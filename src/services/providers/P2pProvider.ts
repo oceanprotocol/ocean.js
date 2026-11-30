@@ -4234,7 +4234,8 @@ export class P2pProvider {
       dockerCmd,
       dockerEntrypoint,
       metadata,
-      secureTls
+      secureTls,
+      ports
     } = params ?? {}
     const authPayload = await this.getSignedCommandParams(
       nodeUri,
@@ -4259,7 +4260,10 @@ export class P2pProvider {
         ...(dockerCmd !== undefined ? { dockerCmd } : {}),
         ...(dockerEntrypoint !== undefined ? { dockerEntrypoint } : {}),
         ...(metadata !== undefined ? { metadata } : {}),
-        ...(secureTls !== undefined ? { secureTls } : {})
+        ...(secureTls !== undefined ? { secureTls } : {}),
+        // Port change — independent of REUSE/RESPEC; omitted ⇒ keep current ports. The node
+        // reads only `ports` on restart (never the legacy `exposedPorts`).
+        ...(ports !== undefined ? { ports } : {})
       },
       signerOrAuthToken,
       signal

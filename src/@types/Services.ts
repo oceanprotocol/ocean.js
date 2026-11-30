@@ -139,6 +139,47 @@ export interface ServiceOutputArchive {
   containerId: string // the container it was taken from
 }
 
+// Whether a service can serve requests, as opposed to merely having a running container.
+export type ServiceReadinessState =
+  | 'waiting' // not answering as expected yet — the normal warm-up window
+  | 'ready' // answered the node's readiness request
+  | 'failing' // it was ready and stopped answering
+  | 'unknown' // answered only with an auth challenge, which says nothing about the workload behind it
+
+export interface ServiceReadiness {
+  state: ServiceReadinessState
+  engine: string // which probe profile decided this ('vllm', 'llamacpp', 'comfyui', 'generic')
+  readySince?: number // Unix ms of the first successful check of the current container
+  lastCheckedAt?: number // Unix ms; owner-only: stripped from SERVICE_LIST
+  consecutiveFailures?: number // owner-only: stripped from SERVICE_LIST
+  httpStatus?: number // last response status; owner-only: stripped from SERVICE_LIST
+  lastError?: string // owner-only: stripped from SERVICE_LIST
+  probedUrl?: string // owner-only: stripped from SERVICE_LIST
+}
+
+// Byte progress of the image pull, aggregated from the Docker daemon's per-layer counts.
+export interface ServiceImagePullProgress {
+  phase: 'downloading' | 'extracting' | 'complete'
+  downloadedBytes: number
+  totalBytes: number
+  percent: number
+  layersTotal: number
+  layersDone: number
+  updatedAt: number // Unix ms
+}
+
+// How much of its model a service has downloaded at startup.
+export interface ServiceModelDownload {
+  modelId?: string // the repo being fetched, when it is a Hub id; stripped from SERVICE_LIST
+  downloadedBytes: number
+  totalBytes?: number
+  percent?: number
+  filesComplete: number
+  filesInFlight: number
+  filesTotal?: number // when the service lists its downloads up front
+  updatedAt: number // Unix ms
+}
+
 // As returned by the node (userData is always stripped from responses).
 export interface ServiceJob {
   serviceId: string // unique id for a running service — distinct from a compute jobId
@@ -162,6 +203,9 @@ export interface ServiceJob {
   expiresAt: number // Unix ms timestamp
   duration: number // requested seconds
   exposedPorts: number[]
+  // Pinned host ports the caller requested, keyed by containerPort (string). Only pinned
+  // entries appear; auto-allocated ports are absent. Resolved host ports live in `endpoints`.
+  requestedHostPorts?: Record<string, number>
   endpoints: ServiceJobEndpoint[]
   resources: any[] // ComputeResourceRequestWithPrice[] on the node
   payment: ServiceJobPayment // initial start payment
@@ -181,6 +225,12 @@ export interface ServiceJob {
   // outputBucketId (their results are in the bucket). Owner-scoped: SERVICE_LIST strips them.
   outputArchives?: ServiceOutputArchive[]
   secureTls?: number[] // container ports served over HTTPS
+  // Whether the workload answers yet. `Running` only means the container started; a model
+  // server can take minutes more. Absent when the node has nothing to probe (no exposed
+  // port) or predates readiness reporting.
+  readiness?: ServiceReadiness
+  imagePull?: ServiceImagePullProgress
+  modelDownload?: ServiceModelDownload
 }
 
 // Returned by SERVICE_LIST, which is authenticated but NOT owner-scoped (any consumer
@@ -230,6 +280,15 @@ export interface ServicePayment {
 // so a plaintext secret can never be forwarded unencrypted.
 export type ServiceUserData = Record<string, unknown>
 
+// A port the service exposes. `hostPort` omitted ⇒ the node auto-allocates a host port from
+// its hostPortRange (legacy behaviour). `hostPort` set ⇒ pin that specific host port; the node
+// rejects the command if it is outside hostPortRange or not free. Mirrors ocean-node's
+// ServicePortRequest.
+export interface ServicePortRequest {
+  containerPort: number // 1..65535
+  hostPort?: number // 1..65535; omitted = auto-allocate
+}
+
 // The container specification shared by serviceStart and serviceRestart. Every field is
 // optional here; the consuming type decides which are required (serviceStart re-declares
 // `image` as mandatory). `userData` is always ECIES-encrypted to the node before sending.
@@ -249,6 +308,14 @@ export interface ServiceContainerSpec {
   // [] turns TLS off. Omitted on restart keeps the stored list, unless the node's config
   // no longer allows TLS: then the service restarts without TLS
   secureTls?: number[]
+  // Exposed ports, optionally with a PINNED host port per entry (`hostPort` omitted =
+  // auto-allocate). Independent of the RESPEC rule, like `metadata`. On serviceStart `ports`
+  // supersedes the legacy `exposedPorts` when both are sent; on serviceRestart the node reads
+  // ONLY `ports` (never `exposedPorts`) and an omitted `ports` keeps the service's current ports.
+  // Must be NON-EMPTY or omitted: the node rejects an empty array with a 400
+  // (`"ports" must be a non-empty array`). Unlike `userData`/`dockerCmd`, `[]` is NOT a valid
+  // "replace with none" value here.
+  ports?: ServicePortRequest[]
 }
 
 // Optional container-spec overrides for serviceRestart. The node treats the restart

@@ -2299,7 +2299,8 @@ export class HttpProvider {
       dockerCmd,
       dockerEntrypoint,
       metadata,
-      secureTls
+      secureTls,
+      ports
     } = params ?? {}
     const route = this.baseUrl(nodeUri) + '/api/services/serviceRestart'
     const authPayload = await this.getSignedCommandParams(
@@ -2329,7 +2330,10 @@ export class HttpProvider {
         ...(dockerCmd !== undefined ? { dockerCmd } : {}),
         ...(dockerEntrypoint !== undefined ? { dockerEntrypoint } : {}),
         ...(metadata !== undefined ? { metadata } : {}),
-        ...(secureTls !== undefined ? { secureTls } : {})
+        ...(secureTls !== undefined ? { secureTls } : {}),
+        // Port change — independent of REUSE/RESPEC; omitted ⇒ keep current ports. The node
+        // reads only `ports` on restart (never the legacy `exposedPorts`).
+        ...(ports !== undefined ? { ports } : {})
       }),
       signal
     })
