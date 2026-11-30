@@ -3934,24 +3934,6 @@ export class P2pProvider {
   }
 
   /** Public, unsigned: returns the node's detailed status. Rethrows on failure. */
-  public async getNodeDetailedStatus(
-    nodeUri: OceanNode,
-    signal?: AbortSignal
-  ): Promise<NodeStatus> {
-    try {
-      return await this.sendP2pCommand(
-        nodeUri,
-        PROTOCOL_COMMANDS.DETAILED_STATUS,
-        {},
-        null,
-        signal
-      )
-    } catch (e) {
-      LoggerInstance.error('P2P getNodeDetailedStatus (DETAILED_STATUS) failed:', e)
-      throw e
-    }
-  }
-
   /**
    * Enables or disables the node's maintenance (drain) mode via P2P. Admin only.
    *

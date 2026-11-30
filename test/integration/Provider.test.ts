@@ -478,8 +478,8 @@ describe('Provider admin commands tests', function () {
     }
   })
 
-  it('getNodeDetailedStatus returns id and maintenance disabled', async () => {
-    const detailed = await ProviderInstance.getNodeDetailedStatus(providerUrl)
+  it('getNodeStatus (detailed) returns id and maintenance disabled', async () => {
+    const detailed = await ProviderInstance.getNodeStatus(providerUrl, undefined, true)
     assert(detailed, 'No detailed status returned')
     assert(detailed.id, 'Detailed status missing id')
     assert(detailed.maintenance?.enabled === false, 'maintenance should be disabled')

@@ -1215,21 +1215,6 @@ export class BaseProvider {
   }
 
   /**
-   * Returns the node's detailed status. Public, unsigned: no admin gate.
-   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {AbortSignal} [signal] - An optional abort signal.
-   * @returns {Promise<NodeStatus | null>} The detailed status (maintenance counters, C2D
-   *   clusters, ...). Over the HTTP transport this resolves to `null` on failure (mirrors
-   *   `getNodeStatus`); the P2P transport rejects on failure instead.
-   */
-  public async getNodeDetailedStatus(
-    nodeUri: OceanNode,
-    signal?: AbortSignal
-  ): Promise<NodeStatus | null> {
-    return this.getImpl(nodeUri).getNodeDetailedStatus(nodeUri, signal)
-  }
-
-  /**
    * @param detailed when true, requests the node's DETAILED status (adds `indexer`,
    * `c2dClusters`, `supportedSchemas`). Basic status (the default) stays cheap and returns
    * `indexer: []`. Mirrors ocean-node's `status` vs `detailedStatus` split.

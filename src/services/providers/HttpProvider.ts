@@ -1813,29 +1813,6 @@ export class HttpProvider {
     )
   }
 
-  /** Public, unsigned: returns the node's detailed status, or null on failure. */
-  public async getNodeDetailedStatus(
-    nodeUri: string,
-    signal?: AbortSignal
-  ): Promise<NodeStatus | null> {
-    const path = this.baseUrl(nodeUri) + '/directCommand'
-    try {
-      const response = await fetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: PROTOCOL_COMMANDS.DETAILED_STATUS }),
-        signal
-      })
-      // Await the parse INSIDE the try so a malformed body / read failure routes through the
-      // catch and returns null, instead of escaping as an unhandled rejection.
-      if (response?.ok) return await response.json()
-      return null
-    } catch (e) {
-      LoggerInstance.error('getNodeDetailedStatus failed:', e)
-      return null
-    }
-  }
-
   /**
    * Enables or disables the node's maintenance (drain) mode. Admin only: the caller must
    * be in the node's ALLOWED_ADMINS / admin access list.

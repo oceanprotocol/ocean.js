@@ -575,21 +575,30 @@ describe('Node admin commands', () => {
     })
   })
 
-  describe('getNodeDetailedStatus', () => {
-    it('HTTP: one unsigned POST /directCommand and returns the JSON', async () => {
+  describe('getNodeStatus (detailed)', () => {
+    // A node URL distinct from NODE, so mockFetch records the status request instead of
+    // answering it from its special-cased peerId round-trip branch.
+    const DETAILED_NODE = 'http://127.0.0.1:9001'
+
+    it('HTTP: GET /?detailed=true and returns the JSON', async () => {
       const detailed = { id: NODE_PEER_ID, maintenance: { enabled: false } }
       const calls = mockFetch({ ok: true, status: 200, json: detailed })
-      const res = await ProviderInstance.getNodeDetailedStatus(NODE)
+      const res = await ProviderInstance.getNodeStatus(DETAILED_NODE, undefined, true)
       expect(res).to.deep.equal(detailed)
       expect(calls).to.have.length(1)
-      expect(calls[0].method).to.equal('POST')
-      expect(calls[0].url).to.equal(NODE + '/directCommand')
-      expect(calls[0].body).to.deep.equal({ command: 'detailedStatus' })
+      expect(calls[0].method).to.equal('GET')
+      expect(calls[0].url).to.equal(DETAILED_NODE + '/?detailed=true')
     })
 
-    it('HTTP: returns null on a non-ok response', async () => {
+    it('HTTP: rejects on a non-ok response', async () => {
       mockFetch({ ok: false, status: 500, json: {} })
-      expect(await ProviderInstance.getNodeDetailedStatus(NODE)).to.equal(null)
+      let threw = false
+      try {
+        await ProviderInstance.getNodeStatus(DETAILED_NODE, undefined, true)
+      } catch {
+        threw = true
+      }
+      expect(threw).to.equal(true)
     })
 
     it('P2P: sends detailedStatus with a null signer', async () => {
@@ -601,7 +610,7 @@ describe('Node admin commands', () => {
         return { id: NODE_PEER_ID }
       }
       try {
-        const res = await ProviderInstance.getNodeDetailedStatus(PEER)
+        const res = await ProviderInstance.getNodeStatus(PEER, undefined, true)
         expect(res).to.deep.equal({ id: NODE_PEER_ID })
         expect(seen[0]).to.equal(PEER)
         expect(seen[1]).to.equal('detailedStatus')
@@ -613,16 +622,12 @@ describe('Node admin commands', () => {
   })
 
   describe('facade dispatch', () => {
-    const all: Array<{ name: string; call: (n: any) => Promise<any> }> = [
-      ...rows.map((r) => ({ name: r.name, call: (n: any) => r.call(n, agentSig) })),
-      {
-        name: 'getNodeDetailedStatus',
-        call: (n: any) => ProviderInstance.getNodeDetailedStatus(n)
-      }
-    ]
+    const all: Array<{ name: string; call: (n: any) => Promise<any> }> = rows.map(
+      (r) => ({ name: r.name, call: (n: any) => r.call(n, agentSig) })
+    )
 
-    it('covers all ten methods', () => {
-      expect(all).to.have.length(10)
+    it('covers all nine methods', () => {
+      expect(all).to.have.length(9)
     })
 
     for (const m of all) {
