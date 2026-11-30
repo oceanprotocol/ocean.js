@@ -260,6 +260,9 @@ export interface ServiceContainerSpec {
   // auto-allocate). Independent of the RESPEC rule, like `metadata`. On serviceStart `ports`
   // supersedes the legacy `exposedPorts` when both are sent; on serviceRestart the node reads
   // ONLY `ports` (never `exposedPorts`) and an omitted `ports` keeps the service's current ports.
+  // Must be NON-EMPTY or omitted: the node rejects an empty array with a 400
+  // (`"ports" must be a non-empty array`). Unlike `userData`/`dockerCmd`, `[]` is NOT a valid
+  // "replace with none" value here.
   ports?: ServicePortRequest[]
 }
 
