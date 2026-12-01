@@ -290,6 +290,24 @@ describe('ServiceEnvSelection', () => {
       expect(r.cost.costHuman).to.equal(0)
     })
 
+    it('force-books a mandatory (min>0) GPU the node adds even with no GPU requested', () => {
+      const env = makeEnv('mandatory-gpu', 1)
+      // gpu0 is now mandatory: the node books and bills it on every job on this env.
+      env.resources = env.resources.map((r) => (r.id === 'gpu0' ? { ...r, min: 1 } : r))
+      const r = planServiceOnEnv({ env }, { chainId: CHAIN }) as ServiceEnvPlan
+      expect(r.resources).to.deep.equal([{ id: 'gpu0', amount: 1 }])
+      expect(r.cost.costHuman).to.equal(120) // gpu0 price 2 * 1 unit * 60 minutes
+      expect(r.gpu).to.equal(null)
+    })
+
+    it('rejects when a mandatory GPU the node force-books cannot be granted', () => {
+      const env = makeEnv('busy-mandatory-gpu', 1)
+      env.resources = env.resources.map((r) =>
+        r.id === 'gpu0' ? { ...r, min: 1, inUse: 1 } : r
+      )
+      expect(code(planServiceOnEnv({ env }, { chainId: CHAIN }))).to.equal('GPU_LAYOUT')
+    })
+
     it('finds the GPU requirement', () => {
       expect(gpuRequirementOf(REQUIREMENTS).gpuCountEnv).to.equal('TP')
       expect(gpuRequirementOf(REQUIREMENTS.slice(0, 3))).to.equal(undefined)

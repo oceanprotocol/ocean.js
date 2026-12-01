@@ -26,7 +26,9 @@ import type {
 import type { GpuLayout, TemplateResourceRequirement } from '../@types/Services.js'
 import { estimateServiceCost } from './ServiceCost.js'
 import {
+  grantableAmount,
   GpuResourceRequirement,
+  isPooledGpuResource,
   planGpuLayouts,
   sizeSharedResources
 } from './ServiceResources.js'
@@ -376,9 +378,10 @@ export function planServiceOnEnv<T = unknown>(
     const fees: Record<string, number> = {}
     const schedule = schedules.find((f) => f.feeToken === paymentToken)
     for (const p of schedule?.prices ?? []) fees[p.id] = Number(p.price)
+    const gpuRequirement = gpuRequirementOf(request.requirements)
     const candidates = planGpuLayouts({
       gpuResources: envResources.filter((r) => r.type === 'gpu'),
-      requirement: gpuRequirementOf(request.requirements),
+      requirement: gpuRequirement,
       fees,
       forcedGpuCount: request.forcedGpuCount
     })
@@ -390,7 +393,27 @@ export function planServiceOnEnv<T = unknown>(
           : 'no free GPU layout fits'
       )
     const [cheapest] = candidates
-    resources = [...sizing.requests, ...cheapest.gpuRequests]
+    let { gpuRequests } = cheapest
+    // planGpuLayouts folds every min>0 GPU into the chosen layout when a GPU IS requested, but
+    // when the template recommends none it returns an empty plan. The node still force-books
+    // each GPU resource with min>0 and bills it (ServiceResources rule), so add those here;
+    // otherwise `resources` and `cost` would understate a booking the node will make.
+    if (!gpuRequirement) {
+      for (const res of envResources.filter(
+        (r) => r.type === 'gpu' && (r.min ?? 0) > 0
+      )) {
+        const amount = isPooledGpuResource(res)
+          ? (res.total ?? res.max ?? 0)
+          : Math.ceil(res.min ?? 0)
+        if (amount <= 0 || grantableAmount(res) < amount)
+          return reject(
+            'GPU_LAYOUT',
+            `environment force-books GPU ${res.id} (min ${res.min ?? 0}) that cannot be granted now`
+          )
+        gpuRequests = [...gpuRequests, { id: res.id, amount }]
+      }
+    }
+    resources = [...sizing.requests, ...gpuRequests]
     ;({ shortfalls } = sizing)
     if (cheapest.layout && cheapest.groupKey !== null)
       gpu = {
