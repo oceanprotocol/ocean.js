@@ -76,14 +76,7 @@ export type ServiceTemplateKind = 'service' | 'bundle' | 'curated'
 
 // Closed set, so catalogue buckets stay consistent across nodes.
 export type ServiceTemplateCategory =
-  | 'image'
-  | 'video'
-  | 'llm'
-  | 'serving'
-  | 'notebook'
-  | 'embeddings'
-  | 'app'
-  | 'other'
+  'image' | 'video' | 'llm' | 'serving' | 'notebook' | 'embeddings' | 'app' | 'other'
 
 // One thing a bundle pre-downloads. Display metadata only.
 export interface TemplateIncludedItem {
