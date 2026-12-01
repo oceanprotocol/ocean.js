@@ -58,6 +58,7 @@ export interface UserConfigurableEnvVar {
   key: string // env var name, supplied via userData
   validation?: string // optional regex; validated by the node at SERVICE_START time
   sensitive?: boolean // advisory hint for clients/UI (e.g. mask on input)
+  required?: boolean // advisory: the app cannot do its job without it; not enforced node-side
 }
 
 // ── Service template workflow ─────────────────────────────────────────
@@ -69,6 +70,30 @@ export interface ServiceTemplateWorkflow {
   graph?: unknown // the workflow JSON, inlined by the node
 }
 
+// How an entry presents itself; absent means 'service'. 'bundle' and 'curated' are variants
+// built on a parent `service` template.
+export type ServiceTemplateKind = 'service' | 'bundle' | 'curated'
+
+// Closed set, so catalogue buckets stay consistent across nodes.
+export type ServiceTemplateCategory =
+  | 'image'
+  | 'video'
+  | 'llm'
+  | 'serving'
+  | 'notebook'
+  | 'embeddings'
+  | 'app'
+  | 'other'
+
+// One thing a bundle pre-downloads. Display metadata only.
+export interface TemplateIncludedItem {
+  name: string
+  kind: 'model' | 'workflow' | 'customnode' | 'other'
+  sizeGb?: number
+  repoId?: string // Hugging Face repo id
+  url?: string
+}
+
 // ── Public / sanitized template ───────────────────────────────────────
 // Returned by SERVICE_GET_TEMPLATES. `envVars` values are stripped (keys only).
 // Choosing a matching compute environment is the client's responsibility — see
@@ -77,6 +102,14 @@ export interface ServiceTemplatePublic {
   id: string // [a-z0-9][a-z0-9_-]{0,63}
   name?: string
   description?: string
+  // Catalogue metadata: advisory, never affects how the container runs.
+  kind?: ServiceTemplateKind // default 'service'
+  service?: string // bundle/curated only: id of the parent service template
+  outcome?: string // bundle/curated only: the one concrete thing this gets done
+  category?: ServiceTemplateCategory
+  includes?: TemplateIncludedItem[] // bundles only
+  unlisted?: boolean // left out of catalogue listings, still reachable by id
+  order?: number // catalogue position, lowest first
   image: string // base image name
   tag?: string // mutually exclusive with checksum/dockerfile
   checksum?: string // digest: "sha256:<64 hex>"

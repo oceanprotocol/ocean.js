@@ -61,7 +61,8 @@ export interface ComputeResource {
 
 export interface ComputeEnvironmentAccessOptions {
   addresses?: string[]
-  accessLists?: any
+  // One entry per group: { "<chainId>": [access-list contract addresses] }. null = not configured.
+  accessLists?: Array<Record<string, string[]>> | null
 }
 
 export interface ComputeEnvironmentFreeOptions {
