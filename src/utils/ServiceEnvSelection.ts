@@ -26,6 +26,7 @@ import type {
 import type { GpuLayout, TemplateResourceRequirement } from '../@types/Services.js'
 import { estimateServiceCost } from './ServiceCost.js'
 import {
+  assertSingleGpuGroup,
   grantableAmount,
   GpuResourceRequirement,
   isPooledGpuResource,
@@ -412,6 +413,14 @@ export function planServiceOnEnv<T = unknown>(
           )
         gpuRequests = [...gpuRequests, { id: res.id, amount }]
       }
+      // Mandatory GPUs spanning different groups are not bookable as one layout, and
+      // validateGpuPlan rejects such a plan (assertSingleGpuGroup) — reject here too so the
+      // selection and the re-validation agree.
+      const group = assertSingleGpuGroup(
+        envResources.filter((r) => r.type === 'gpu'),
+        gpuRequests
+      )
+      if (group.ok === false) return reject('GPU_LAYOUT', group.reason)
     }
     resources = [...sizing.requests, ...gpuRequests]
     ;({ shortfalls } = sizing)

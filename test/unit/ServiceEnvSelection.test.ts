@@ -308,6 +308,27 @@ describe('ServiceEnvSelection', () => {
       expect(code(planServiceOnEnv({ env }, { chainId: CHAIN }))).to.equal('GPU_LAYOUT')
     })
 
+    it('books several mandatory GPUs in the same group with no GPU requested', () => {
+      const env = makeEnv('two-mandatory-gpu', 1) // gpu0 & gpu1 share a description/group
+      env.resources = env.resources.map((r) => (r.type === 'gpu' ? { ...r, min: 1 } : r))
+      const r = planServiceOnEnv({ env }, { chainId: CHAIN }) as ServiceEnvPlan
+      expect(r.resources).to.deep.equal([
+        { id: 'gpu0', amount: 1 },
+        { id: 'gpu1', amount: 1 }
+      ])
+      expect(r.cost.costHuman).to.equal(300) // (gpu0 2 + gpu1 3) * 1 * 60 minutes
+    })
+
+    it('rejects mandatory GPUs that span different groups', () => {
+      const env = makeEnv('mixed-mandatory-gpu', 1)
+      env.resources = env.resources.map((r) => {
+        if (r.id === 'gpu0') return { ...r, min: 1 }
+        if (r.id === 'gpu1') return { ...r, min: 1, description: 'NVIDIA H100' }
+        return r
+      })
+      expect(code(planServiceOnEnv({ env }, { chainId: CHAIN }))).to.equal('GPU_LAYOUT')
+    })
+
     it('finds the GPU requirement', () => {
       expect(gpuRequirementOf(REQUIREMENTS).gpuCountEnv).to.equal('TP')
       expect(gpuRequirementOf(REQUIREMENTS.slice(0, 3))).to.equal(undefined)
