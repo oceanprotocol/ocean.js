@@ -138,6 +138,19 @@ export interface ServiceOutputArchive {
   containerId: string // the container it was taken from
 }
 
+// Saved stdout/stderr of one removed service container. Docker deletes a container's logs
+// with the container, so the node (ocean-node #1614) saves them at teardown and serves them
+// through SERVICE_GET_STREAMABLE_LOGS after a stop/expiry, until expiresAt + storageExpiry.
+export interface ServiceLogArchive {
+  index: number
+  filename: string // e.g. logs-0.log
+  filesize: number // bytes
+  createdAt: number // Unix ms timestamp
+  containerId: string // the container it was taken from
+  droppedBytes?: number // older output dropped past the node's tail limit; a lower bound
+  cutShort?: boolean // read timed out before the log ended; newest output may be missing
+}
+
 // Whether a service can serve requests, as opposed to merely having a running container.
 export type ServiceReadinessState =
   | 'waiting' // not answering as expected yet — the normal warm-up window
@@ -223,6 +236,9 @@ export interface ServiceJob {
   // Archives of /data/outputs, one per removed container — only for services without an
   // outputBucketId (their results are in the bucket). Owner-scoped: SERVICE_LIST strips them.
   outputArchives?: ServiceOutputArchive[]
+  // Saved container logs, one per removed container. Kept even when the service has an
+  // outputBucketId (the bucket holds only /data/outputs). Owner-scoped: SERVICE_LIST strips them.
+  logArchives?: ServiceLogArchive[]
   // Whether the workload answers yet. `Running` only means the container started; a model
   // server can take minutes more. Absent when the node has nothing to probe (no exposed
   // port) or predates readiness reporting.
@@ -245,6 +261,7 @@ export type ServiceJobListed = Omit<
   | 'additionalDockerFiles'
   | 'runtimeMetrics'
   | 'outputArchives'
+  | 'logArchives'
 >
 
 // Filters for SERVICE_LIST (getServices). With no filters the node returns only the
