@@ -165,7 +165,10 @@ export interface NodeStatus {
   codeHash: string
   allowedAdmins: {
     addresses: string[]
-    accessLists: string[] | null
+    // Per-chain map of admin access-list contract addresses, keyed by chain ID
+    // (e.g. `{ "137": ["0x…"], "8996": ["0x…"] }`), as published by Ocean Node's
+    // `getAdminAddresses()`. `null`/absent when the node has no admin access list configured.
+    accessLists: { [chainId: string]: string[] } | null
   }
   uptime: number
   persistentStorage?: {
