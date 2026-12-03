@@ -178,6 +178,37 @@ const computeEnvs = await ProviderInstance.getComputeEnvironments(providerUrl)
 ```
 For `free start compute` it is not necessary publish flow.
 
+### Choose an environment automatically
+
+`selectServiceEnvironments` is a pure helper that, given the environments you fetched and a
+template's `recommendedResources`, returns every usable environment as a complete plan
+(payment token, duration, resources, GPU layout, estimated cost) ranked best-first, plus the
+ones it rejected with a machine-readable reason. Access is checked through an injected
+callback (`checkEnvAccess` + `createAccessListCheck`), so the function itself does no network
+calls.
+
+```javascript
+const isOnList = createAccessListCheck((chainId) =>
+  hasChain(chainId) ? getSigner(chainId) : undefined
+)
+const consumer = await signer.getAddress()
+const verdicts = new Map()
+for (const env of envs) verdicts.set(env.id, await checkEnvAccess(env, consumer, isOnList))
+
+const { best, plans, rejected } = selectServiceEnvironments({
+  candidates: envs.map((env) => ({ env })),
+  chainId,
+  requirements: template.recommendedResources,
+  paymentToken: flags.token, // may be undefined
+  durationSeconds: flags.duration, // may be undefined
+  forcedGpuCount, // from userData[gpuCountEnv], may be undefined
+  access: (c) => verdicts.get(c.env.id)
+})
+if (!best) throw new Error(rejected.map((r) => `${r.candidate.env.id}: ${r.reason}`).join('\n'))
+// best.candidate.env.id, best.paymentToken, best.durationSeconds, best.resources, best.cost.costHuman
+// if the template has gpuCountEnv and best.gpu: userData[gpuCountEnv] = String(best.gpu.count)
+```
+
 
 ### Free Start Compute
 

@@ -131,6 +131,7 @@ Read-only methods are plain `getX`. `ReceiptOrEstimate<G>` lives in `@types/Retu
 - `ContractUtils.ts` — `sendPreparedTransaction`, `buildUnsignedTx`, `buildTxOverrides`, `getEventFromTx`, `getFairGasPrice`, `amountToUnits`/`unitsToAmount`, `getTokenDecimals`, `setContractDefaults`.
 - `TokenUtils.ts` — ERC20 `approve`/`approveWei`/`allowance`/`balance`/`transfer`/`decimals`.
 - `SignatureUtils.ts` — `signRequest`/`signHash` (the address+nonce+command signing used by Provider/Aquarius). `DdoHelpers.ts` — `generateDid`, `getHash`. Plus `Jwt`, `Logger` (`LoggerInstance`, `LogLevel`), `Constants` (`ZERO_ADDRESS`), `bytes`, `Addresses` (`calculateActiveTemplateIndex`), `eciesencrypt`, and `minAbi` (a minimal ERC20 ABI for token utils).
+- `ServiceEnvSelection.ts` — pure environment selection for services (`selectServiceEnvironments`); composes `ServiceResources` and `ServiceCost`; access via injected `AccessListCheck`.
 
 ### @types/ — shared types
 

@@ -29,6 +29,25 @@ export interface ComputeResourceRequest {
   amount: number
 }
 
+/**
+ * A cross-resource constraint the node enforces (ocean-node ResourceConstraint): when a parent
+ * resource is requested, it constrains another resource. Exactly one of `id` | `type` is set.
+ */
+export interface ResourceConstraint {
+  /** Exact single-resource target (e.g. 'ram', 'gpu0'). */
+  id?: string
+  /** Group target: aggregates across all env resources whose `type` matches (e.g. 'gpu'). */
+  type?: string
+  /** Min units of the target; per unit of the parent when `perUnit`, else an absolute floor. */
+  min?: number
+  /** Max units of the target; per unit of the parent when `perUnit`, else an absolute ceiling. */
+  max?: number
+  /** undefined/true = ratio (parentAmount * value); false = absolute, enforced only if parent > 0. */
+  perUnit?: boolean
+  /** When true, this constraint's contribution SUMS with matching aggregate ones into one `id`. */
+  aggregate?: boolean
+}
+
 /** Result of `estimateServiceCost` — mirrors ocean-node's `calculateResourcesCost`. */
 export interface ServiceCostEstimate {
   /** Cost in human token units, computed with the node's own arithmetic. */
@@ -54,6 +73,9 @@ export interface ComputeResource {
   description?: string
   init?: { [key: string]: any }
   inUse?: number // for display purposes
+  // Cross-resource constraints the node enforces when this resource is requested as a parent
+  // (e.g. a GPU requiring N cpu per unit). See ResourceConstraint.
+  constraints?: ResourceConstraint[]
   // Memory of ONE unit, e.g. "143771 MiB"; the node requires it on GPUs. Parse with
   // parseMemoryTotalBytes(); absent or unparseable means unknown, never big enough.
   memoryTotal?: string
@@ -61,7 +83,8 @@ export interface ComputeResource {
 
 export interface ComputeEnvironmentAccessOptions {
   addresses?: string[]
-  accessLists?: any
+  // One entry per group: { "<chainId>": [access-list contract addresses] }. null = not configured.
+  accessLists?: Array<Record<string, string[]>> | null
 }
 
 export interface ComputeEnvironmentFreeOptions {
