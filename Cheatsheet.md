@@ -10,7 +10,7 @@
 
 ```bash
 npm init
-npm install @oceanprotocol/lib crypto-js ethers typescript @types/node ts-node
+npm install @oceanprotocol/lib ethers typescript @types/node ts-node
 ```
 
 ### Configuration

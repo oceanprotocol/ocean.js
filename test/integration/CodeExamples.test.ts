@@ -66,7 +66,7 @@
 /// Install dependencies running the following command in your terminal:
 
 /// ```bash
-/// npm install @oceanprotocol/lib crypto-js ethers
+/// npm install @oceanprotocol/lib ethers
 /// ```
 
 /// ## 4. Import dependencies and add variables and constants
@@ -79,7 +79,7 @@
 import fs from 'fs'
 import { assert } from 'chai'
 import { ethers, formatEther, getAddress, JsonRpcProvider, Signer, toBeHex } from 'ethers'
-import crypto from 'crypto-js'
+import { createHash } from 'node:crypto'
 import { homedir } from 'os'
 import {
   approve,
@@ -110,7 +110,7 @@ import {
 } from '../../src/index.js'
 import { DDO, ValidateMetadata } from '@oceanprotocol/ddo-js'
 /// ```
-const { SHA256 } = crypto
+const SHA256 = (input) => createHash('sha256').update(input).digest('hex')
 
 /// <!--
 describe('Marketplace flow tests', async () => {
