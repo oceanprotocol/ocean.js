@@ -661,6 +661,34 @@ export function planServiceOnEnv<T = unknown>(
   if ('code' in constrained) return reject(constrained.code, constrained.reason)
   ;({ resources } = constrained)
 
+  // applyResourceConstraints runs after the GPU-group checks above, and a `type: 'gpu'` group
+  // constraint settles through bumpGroupToFloor over every GPU group (not one). That can leave
+  // `resources` booking GPUs from different groups, which the caller's pre-payment re-check
+  // (validateGpuPlan -> assertSingleGpuGroup) rejects. Re-assert single-group on the settled
+  // request so selection and re-validation agree. A no-op unless a constraint raised GPUs.
+  const gpuGroup = assertSingleGpuGroup(
+    (env.resources ?? []).filter((r) => r.type === 'gpu'),
+    resources
+  )
+  if (gpuGroup.ok === false) return reject('GPU_LAYOUT', gpuGroup.reason)
+
+  // Mirror the node's separate availability gate (checkIfResourcesAreAvailable), which runs on
+  // the final request after checkResourceConstraints. A constraint floor raises an amount using
+  // only the resource's `max` as headroom (bumpGroupToFloor/setAmount, exactly like the node),
+  // so it can demand more than can be granted right now; the node then refuses the booking.
+  // Reject it here too, with grantableAmount as the availability proxy the rest of this file
+  // already uses. A no-op outside the constraint path (every other amount is grantable by
+  // construction), so it only ever catches a constraint over-allocating.
+  const envById = new Map((env.resources ?? []).map((r) => [r.id, r]))
+  for (const r of resources) {
+    const res = envById.get(r.id)
+    if (res && grantableAmount(res) < r.amount)
+      return reject(
+        'RESOURCE_CONSTRAINT',
+        `${r.id} cannot be granted now (constraint needs ${r.amount})`
+      )
+  }
+
   const cost = estimateServiceCost(env, chainId, paymentToken, resources, durationSeconds)
   if (cost === null)
     return reject('NO_PRICING_ON_CHAIN', `no pricing on chain ${chainId}`)

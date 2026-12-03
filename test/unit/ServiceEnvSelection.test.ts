@@ -488,6 +488,52 @@ describe('ServiceEnvSelection', () => {
       expect((r as ServiceEnvRejection).reason).to.contain('max is 32')
     })
 
+    it('rejects a constraint floor that cannot be granted now', () => {
+      // Only 2 cpu free (inUse 30), but gpu0 requires 8: the node raises cpu to 8 and then
+      // refuses it at its availability gate, so selection must reject rather than plan it.
+      const env = makeEnv('starved', 1)
+      env.resources = env.resources.map((r) =>
+        r.id === 'cpu'
+          ? { ...r, inUse: 30 }
+          : r.id === 'gpu0'
+            ? { ...r, constraints: [{ id: 'cpu', min: 8 }] }
+            : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        { chainId: CHAIN, resources: [{ id: 'gpu0', amount: 1 }] }
+      )
+      expect(code(r)).to.equal('RESOURCE_CONSTRAINT')
+      expect((r as ServiceEnvRejection).reason).to.contain('cannot be granted now')
+    })
+
+    it('rejects when a GPU group constraint settles across different groups', () => {
+      // gpu0 and gpu1 are different models (groups); a type:'gpu' floor of 2 bumps gpu1 to meet
+      // it, mixing groups. validateGpuPlan would reject that, so selection rejects it too.
+      const env = makeEnv('mixed-groups', 1)
+      env.resources = env.resources.map((r) =>
+        r.id === 'gpu0'
+          ? { ...r, description: 'NVIDIA A6000' }
+          : r.id === 'gpu1'
+            ? { ...r, description: 'NVIDIA H100' }
+            : r.id === 'cpu'
+              ? { ...r, constraints: [{ type: 'gpu', min: 2 }] }
+              : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        {
+          chainId: CHAIN,
+          resources: [
+            { id: 'cpu', amount: 1 },
+            { id: 'gpu0', amount: 1 }
+          ]
+        }
+      )
+      expect(code(r)).to.equal('GPU_LAYOUT')
+      expect((r as ServiceEnvRejection).reason).to.contain('mixes groups')
+    })
+
     it('finds the GPU requirement', () => {
       expect(gpuRequirementOf(REQUIREMENTS).gpuCountEnv).to.equal('TP')
       expect(gpuRequirementOf(REQUIREMENTS.slice(0, 3))).to.equal(undefined)
