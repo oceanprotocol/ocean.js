@@ -157,7 +157,7 @@ import { createHash } from 'node:crypto'
 import { DDO } from '@oceanprotocol/ddo-js'
 import { EscrowContract } from '../../src/contracts/Escrow.js'
 import BigNumber from 'bignumber.js'
-const SHA256 = (input: string) => createHash('sha256').update(input).digest('hex')
+const SHA256 = (input) => createHash('sha256').update(input).digest('hex')
 /// ```
 
 /// ### 4.2. Constants and variables

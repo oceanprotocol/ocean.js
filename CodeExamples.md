@@ -110,7 +110,7 @@ import {
 } from '../../src/index.js'
 import { DDO, ValidateMetadata } from '@oceanprotocol/ddo-js'
 ```
-const SHA256 = (input: string) => createHash('sha256').update(input).digest('hex')
+const SHA256 = (input) => createHash('sha256').update(input).digest('hex')
 
 <!--
 describe('Marketplace flow tests
