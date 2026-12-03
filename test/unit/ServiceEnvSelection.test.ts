@@ -159,7 +159,7 @@ describe('ServiceEnvSelection', () => {
       expect(three.rejected[0].reason).to.contain('exactly 3 GPU(s)')
     })
 
-    it('uses explicit resources as given, without GPU planning', () => {
+    it('normalizes explicit resources against the env (fills mins, drops unknown ids), without GPU planning', () => {
       const s = selectServiceEnvironments({
         ...base,
         resources: [
@@ -167,10 +167,12 @@ describe('ServiceEnvSelection', () => {
           { id: 'zz', amount: 1 }
         ]
       })
-      expect(amounts(s.best)).to.equal('cpu=2,zz=1')
+      // cpu kept at 2; ram/disk (min 1) filled in as the node would; unknown id 'zz' dropped
+      // (the node never looks at a resource it does not advertise); gpus (min 0) omitted.
+      expect(amounts(s.best)).to.equal('cpu=2,ram=1,disk=1')
       expect(s.best.gpu).to.equal(null)
-      expect(s.best.cost.costHuman).to.equal(120)
-      expect(s.best.cost.unpricedResourceIds).to.deep.equal(['zz'])
+      expect(s.best.cost.costHuman).to.equal(120) // cpu 2 * 1 * 60; ram/disk priced 0
+      expect(s.best.cost.unpricedResourceIds).to.deep.equal([])
     })
 
     it('ranks verified access before unknown, whatever the price', () => {
@@ -280,14 +282,78 @@ describe('ServiceEnvSelection', () => {
       expect(r.resources[0]).to.deep.equal({ id: 'cpu', amount: 4 })
     })
 
-    it('books nothing for a request with no requirements', () => {
+    it('force-books the mandatory (min>0) cpu/ram/disk the node adds for a request with no requirements', () => {
+      // The default env has cpu/ram/disk at min 1: the node force-books and bills them on
+      // every job, so a request that declares nothing must still carry them.
       const r = planServiceOnEnv(
         { env: makeEnv('x', 1) },
         { chainId: CHAIN }
       ) as ServiceEnvPlan
-      expect(r.resources).to.deep.equal([])
+      expect(r.resources).to.deep.equal([
+        { id: 'cpu', amount: 1 },
+        { id: 'ram', amount: 1 },
+        { id: 'disk', amount: 1 }
+      ])
       expect(r.gpu).to.equal(null)
-      expect(r.cost.costHuman).to.equal(0)
+      expect(r.cost.costHuman).to.equal(60) // cpu price 1 * 1 unit * 60 minutes (ram/disk free)
+    })
+
+    it('force-books a mandatory shared resource the template leaves out', () => {
+      // Template declares ram and disk but not cpu; the env's cpu (min 1) must still be booked
+      // and billed, or `resources`/`cost` would understate what the node runs.
+      const r = planServiceOnEnv(
+        { env: makeEnv('omit-cpu', 1) },
+        {
+          chainId: CHAIN,
+          requirements: [
+            { id: 'ram', recommended: 32, unit: 'GB' },
+            { id: 'disk', recommended: 100, unit: 'GB' }
+          ]
+        }
+      ) as ServiceEnvPlan
+      expect(r.resources).to.deep.equal([
+        { id: 'ram', amount: 30 },
+        { id: 'disk', amount: 94 },
+        { id: 'cpu', amount: 1 }
+      ])
+      expect(r.cost.costHuman).to.equal(60) // cpu 1 * 1 * 60 minutes; ram/disk priced 0
+    })
+
+    it('rejects when a mandatory shared resource the node force-books cannot be granted', () => {
+      const env = makeEnv('busy-cpu', 1)
+      // cpu is exhausted: the node would still force-book its min, so the plan is not bookable.
+      env.resources = env.resources.map((r) =>
+        r.id === 'cpu' ? { ...r, total: 1, max: 1, inUse: 1 } : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        { chainId: CHAIN, requirements: [{ id: 'ram', recommended: 32, unit: 'GB' }] }
+      )
+      expect(code(r)).to.equal('SHARED_RESOURCES')
+    })
+
+    it('rejects an explicit resource above the environment max (as the node throws)', () => {
+      // cpu max is 32 on this env; 100 is over max -> the node would throw "Not enough cpu".
+      const r = planServiceOnEnv(
+        { env: makeEnv('over-max', 1) },
+        { chainId: CHAIN, resources: [{ id: 'cpu', amount: 100 }] }
+      )
+      expect(code(r)).to.equal('RESOURCE_OVER_MAX')
+      expect((r as ServiceEnvRejection).reason).to.contain('max is 32')
+    })
+
+    it('raises a below-min / negative explicit amount to the min and fills the rest, like the node', () => {
+      const r = planServiceOnEnv(
+        { env: makeEnv('neg', 1) },
+        { chainId: CHAIN, resources: [{ id: 'cpu', amount: -2 }] }
+      ) as ServiceEnvPlan
+      // cpu -2 -> raised to its min (1); ram/disk (min 1) filled in.
+      expect(r.resources).to.deep.equal([
+        { id: 'cpu', amount: 1 },
+        { id: 'ram', amount: 1 },
+        { id: 'disk', amount: 1 }
+      ])
+      expect(r.cost.costHuman).to.equal(60) // cpu 1 * 1 * 60; ram/disk priced 0
     })
 
     it('force-books a mandatory (min>0) GPU the node adds even with no GPU requested', () => {
@@ -295,8 +361,14 @@ describe('ServiceEnvSelection', () => {
       // gpu0 is now mandatory: the node books and bills it on every job on this env.
       env.resources = env.resources.map((r) => (r.id === 'gpu0' ? { ...r, min: 1 } : r))
       const r = planServiceOnEnv({ env }, { chainId: CHAIN }) as ServiceEnvPlan
-      expect(r.resources).to.deep.equal([{ id: 'gpu0', amount: 1 }])
-      expect(r.cost.costHuman).to.equal(120) // gpu0 price 2 * 1 unit * 60 minutes
+      // The env's cpu/ram/disk (min 1) are force-booked too; only gpu0 and cpu are priced.
+      expect(r.resources).to.deep.equal([
+        { id: 'cpu', amount: 1 },
+        { id: 'ram', amount: 1 },
+        { id: 'disk', amount: 1 },
+        { id: 'gpu0', amount: 1 }
+      ])
+      expect(r.cost.costHuman).to.equal(180) // cpu 1*60 + gpu0 2*60 (ram/disk free)
       expect(r.gpu).to.equal(null)
     })
 
@@ -313,10 +385,13 @@ describe('ServiceEnvSelection', () => {
       env.resources = env.resources.map((r) => (r.type === 'gpu' ? { ...r, min: 1 } : r))
       const r = planServiceOnEnv({ env }, { chainId: CHAIN }) as ServiceEnvPlan
       expect(r.resources).to.deep.equal([
+        { id: 'cpu', amount: 1 },
+        { id: 'ram', amount: 1 },
+        { id: 'disk', amount: 1 },
         { id: 'gpu0', amount: 1 },
         { id: 'gpu1', amount: 1 }
       ])
-      expect(r.cost.costHuman).to.equal(300) // (gpu0 2 + gpu1 3) * 1 * 60 minutes
+      expect(r.cost.costHuman).to.equal(360) // cpu 1*60 + (gpu0 2 + gpu1 3) * 1 * 60 minutes
     })
 
     it('rejects mandatory GPUs that span different groups', () => {
@@ -327,6 +402,90 @@ describe('ServiceEnvSelection', () => {
         return r
       })
       expect(code(planServiceOnEnv({ env }, { chainId: CHAIN }))).to.equal('GPU_LAYOUT')
+    })
+
+    it('raises cpu to an aggregate GPU floor and bills it (node ResourceConstraint example)', () => {
+      // Two per-device GPUs, each {id:'cpu', min:1, max:4, aggregate:true} -> cpu in [2, 8].
+      const env = makeEnv('agg-gpu', 1)
+      env.resources = env.resources.map((r) =>
+        r.type === 'gpu'
+          ? { ...r, constraints: [{ id: 'cpu', min: 1, max: 4, aggregate: true }] }
+          : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        {
+          chainId: CHAIN,
+          resources: [
+            { id: 'cpu', amount: 1 },
+            { id: 'gpu0', amount: 1 },
+            { id: 'gpu1', amount: 1 }
+          ]
+        }
+      ) as ServiceEnvPlan
+      // cpu raised 1 -> 2 (1 per GPU, both rented); ram/disk filled to min.
+      expect(r.resources).to.deep.equal([
+        { id: 'cpu', amount: 2 },
+        { id: 'ram', amount: 1 },
+        { id: 'disk', amount: 1 },
+        { id: 'gpu0', amount: 1 },
+        { id: 'gpu1', amount: 1 }
+      ])
+      expect(r.cost.costHuman).to.equal(420) // cpu 2*60 + gpu0 2*60 + gpu1 3*60
+    })
+
+    it('rejects when an aggregate constraint ceiling is exceeded', () => {
+      const env = makeEnv('agg-cap', 1)
+      env.resources = env.resources.map((r) =>
+        r.type === 'gpu'
+          ? { ...r, constraints: [{ id: 'cpu', max: 4, aggregate: true }] }
+          : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        {
+          chainId: CHAIN,
+          resources: [
+            { id: 'cpu', amount: 20 },
+            { id: 'gpu0', amount: 1 },
+            { id: 'gpu1', amount: 1 }
+          ]
+        }
+      )
+      expect(code(r)).to.equal('RESOURCE_CONSTRAINT')
+      expect((r as ServiceEnvRejection).reason).to.contain('max allowed 8')
+    })
+
+    it('raises cpu to a direct per-unit GPU floor', () => {
+      const env = makeEnv('direct-gpu', 1)
+      env.resources = env.resources.map((r) =>
+        r.id === 'gpu0' ? { ...r, constraints: [{ id: 'cpu', min: 4 }] } : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        { chainId: CHAIN, resources: [{ id: 'gpu0', amount: 1 }] }
+      ) as ServiceEnvPlan
+      // gpu0 requires 4 cpu per unit; cpu filled to min 1 then raised to 4.
+      expect(r.resources).to.deep.equal([
+        { id: 'cpu', amount: 4 },
+        { id: 'ram', amount: 1 },
+        { id: 'disk', amount: 1 },
+        { id: 'gpu0', amount: 1 }
+      ])
+      expect(r.cost.costHuman).to.equal(360) // cpu 4*60 + gpu0 2*60
+    })
+
+    it('rejects a constraint floor that exceeds the target max', () => {
+      const env = makeEnv('impossible', 1)
+      env.resources = env.resources.map((r) =>
+        r.id === 'gpu0' ? { ...r, constraints: [{ id: 'cpu', min: 100 }] } : r
+      )
+      const r = planServiceOnEnv(
+        { env },
+        { chainId: CHAIN, resources: [{ id: 'gpu0', amount: 1 }] }
+      )
+      expect(code(r)).to.equal('RESOURCE_CONSTRAINT')
+      expect((r as ServiceEnvRejection).reason).to.contain('max is 32')
     })
 
     it('finds the GPU requirement', () => {

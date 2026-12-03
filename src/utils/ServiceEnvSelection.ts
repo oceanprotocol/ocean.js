@@ -20,6 +20,7 @@
 import { Contract, Provider, Signer } from 'ethers'
 import type {
   ComputeEnvironment,
+  ComputeResource,
   ComputeResourceRequest,
   ServiceCostEstimate
 } from '../@types/Compute.js'
@@ -192,6 +193,8 @@ export type ServiceEnvRejectionCode =
   | 'DURATION_BELOW_MIN'
   | 'DURATION_ABOVE_MAX'
   | 'SHARED_RESOURCES' // cpu/ram/disk cannot be granted
+  | 'RESOURCE_OVER_MAX' // an explicit request exceeds the resource's max
+  | 'RESOURCE_CONSTRAINT' // a cross-resource constraint cannot be satisfied
   | 'GPU_LAYOUT' // no declared GPU layout fits the free GPUs
 
 /** A complete, bookable way to run the service on one environment. */
@@ -223,7 +226,14 @@ export interface ServiceEnvRequest {
   chainId: number
   /** The template's recommendedResources; ignored when `resources` is given. */
   requirements?: TemplateResourceRequirement[]
-  /** Explicit resources: skips sizing and GPU planning. */
+  /**
+   * Explicit resources: skips template sizing and GPU layout planning, but is still normalized
+   * against the environment exactly as the node's checkAndFillMissingResources does — omitted
+   * resources are filled to their min, below-min (and negative) amounts are raised to the min,
+   * an amount above a resource's max is rejected (RESOURCE_OVER_MAX), an amount that cannot be
+   * granted now is rejected (SHARED_RESOURCES), and an id the environment does not advertise is
+   * dropped. So `resources` and `cost` match what the node will book.
+   */
   resources?: ComputeResourceRequest[]
   /**
    * One token, or several in order of preference (the first the environment accepts wins).
@@ -283,6 +293,200 @@ export function defaultServiceDuration(env: ComputeEnvironment): number {
   const min = env.minServiceDuration ?? 0
   const max = env.maxServiceDuration ?? Number.POSITIVE_INFINITY
   return Math.min(Math.max(DEFAULT_SERVICE_DURATION_SECONDS, min), max)
+}
+
+/**
+ * Normalizes an explicit resource request against an environment, mirroring ocean-node's
+ * `checkAndFillMissingResources` (compute_engine_base): it walks the environment's own resources
+ * (so an id the environment does not advertise is dropped, as the node never looks at it), fills
+ * an omitted or zero request to the resource's min, raises a below-min or negative amount to the
+ * min, and rejects an amount above the resource's max. It also rejects an amount that cannot be
+ * granted right now, matching the node's separate availability gate. Zero amounts are omitted.
+ * @param {ComputeResource[]} envResources the environment's resources
+ * @param {ComputeResourceRequest[]} requested the caller's explicit resources
+ * @returns {{ resources: ComputeResourceRequest[] } | { code: ServiceEnvRejectionCode; reason:
+ * string }} the normalized requests, or the first reason it cannot be booked
+ */
+export function normalizeExplicitResources(
+  envResources: ComputeResource[],
+  requested: ComputeResourceRequest[]
+):
+  | { resources: ComputeResourceRequest[] }
+  | { code: ServiceEnvRejectionCode; reason: string } {
+  const out: ComputeResourceRequest[] = []
+  for (const res of envResources) {
+    const amount = requested.find((r) => r.id === res.id)?.amount
+    const min = (res.min ?? 0) > 0 ? (res.min ?? 0) : 0
+    const max = res.max ?? 0
+    let desired: number
+    // `!amount` (node's `!desired`) is true for an absent, zero or NaN amount -> fill to min; a
+    // negative amount is truthy, so it falls through and is raised to the min below.
+    if (!amount) {
+      desired = min
+    } else {
+      desired = amount < min ? min : amount
+      if (desired > max)
+        return {
+          code: 'RESOURCE_OVER_MAX',
+          reason: `not enough ${res.id}: requested ${amount}, but max is ${max}`
+        }
+    }
+    if (desired <= 0) continue
+    if (grantableAmount(res) < desired)
+      return {
+        code: 'SHARED_RESOURCES',
+        reason: `${res.id} cannot be granted now (needs ${desired})`
+      }
+    out.push({ id: res.id, amount: desired })
+  }
+  return { resources: out }
+}
+
+/** A constraint failure, or null when the phase passed (side effects already applied). */
+type ConstraintFailure = { code: ServiceEnvRejectionCode; reason: string } | null
+
+/**
+ * Applies an environment's cross-resource `constraints` to a resource request, mirroring
+ * ocean-node's checkResourceConstraints (compute_engine_base). It runs the same two-phase
+ * settle, so the result does not depend on the order resources appear in the environment: every
+ * floor first (direct per-parent minima, then aggregate minima summed across parents), raising a
+ * target up to its floor (inserting it when the request omitted it), then every ceiling,
+ * rejecting a request that exceeds one. A floor that needs more than the target's own max is
+ * unsatisfiable. Operates on a copy; the input is not mutated.
+ * @param {ComputeEnvironment} env the environment (reads resources[].constraints, min, max, inUse)
+ * @param {ComputeResourceRequest[]} resources the request to settle
+ * @returns {{ resources: ComputeResourceRequest[] } | { code: ServiceEnvRejectionCode; reason:
+ * string }} the settled requests (zero amounts omitted), or the first constraint it cannot meet
+ */
+export function applyResourceConstraints(
+  env: ComputeEnvironment,
+  resources: ComputeResourceRequest[]
+):
+  | { resources: ComputeResourceRequest[] }
+  | { code: ServiceEnvRejectionCode; reason: string } {
+  const envResources = env.resources ?? []
+  const out: ComputeResourceRequest[] = resources.map((r) => ({ ...r }))
+
+  const amountOf = (id: string): number => out.find((r) => r.id === id)?.amount ?? 0
+  const setAmount = (id: string, amount: number): void => {
+    const found = out.find((r) => r.id === id)
+    if (found) found.amount = amount
+    else out.push({ id, amount })
+  }
+  const maxOf = (id: string): number => envResources.find((r) => r.id === id)?.max ?? 0
+  const groupIds = (type: string): string[] =>
+    envResources.filter((r) => r.type === type).map((r) => r.id)
+  const groupAmount = (ids: string[]): number =>
+    ids.reduce((sum, id) => sum + amountOf(id), 0)
+  const groupMax = (ids: string[]): number => ids.reduce((sum, id) => sum + maxOf(id), 0)
+  // Raise members of a group until their combined amount grows by `deficit`, preferring the most
+  // available (lowest inUse) then config order, never exceeding any member's own max.
+  const bumpGroupToFloor = (ids: string[], deficit: number): void => {
+    let remaining = deficit
+    const candidates = ids
+      .map((id) => ({
+        id,
+        current: amountOf(id),
+        headroom: maxOf(id) - amountOf(id),
+        inUse: envResources.find((r) => r.id === id)?.inUse ?? 0
+      }))
+      .filter((c) => c.headroom > 0)
+      .sort((a, b) => a.inUse - b.inUse)
+    for (const c of candidates) {
+      if (remaining <= 0) break
+      const bump = Math.min(c.headroom, remaining)
+      setAmount(c.id, c.current + bump)
+      remaining -= bump
+    }
+  }
+
+  // Non-aggregate constraints, one phase: 'min' raises targets to their floor (rejecting when a
+  // floor exceeds the target's max), 'max' rejects a ceiling violation.
+  const direct = (phase: 'min' | 'max'): ConstraintFailure => {
+    for (const parent of envResources) {
+      if (!parent.constraints?.length) continue
+      const parentAmount = amountOf(parent.id)
+      if (parentAmount <= 0) continue
+      for (const c of parent.constraints) {
+        if (c.aggregate) continue
+        const perUnit = c.perUnit !== false
+        const isGroup = c.type !== undefined
+        const targetIds = isGroup ? groupIds(c.type as string) : [c.id as string]
+        const label = isGroup ? `${c.type} resources` : String(c.id)
+        const current = isGroup ? groupAmount(targetIds) : amountOf(c.id as string)
+        if (phase === 'min' && c.min !== undefined) {
+          const requiredMin = perUnit ? parentAmount * c.min : c.min
+          if (current < requiredMin) {
+            const targetMax = isGroup ? groupMax(targetIds) : maxOf(c.id as string)
+            if (requiredMin > targetMax)
+              return {
+                code: 'RESOURCE_CONSTRAINT',
+                reason: `${parentAmount} ${parent.id} requires at least ${requiredMin} ${label}, but max is ${targetMax}`
+              }
+            if (isGroup) bumpGroupToFloor(targetIds, requiredMin - current)
+            else setAmount(c.id as string, requiredMin)
+          }
+        }
+        if (phase === 'max' && c.max !== undefined) {
+          const requiredMax = perUnit ? parentAmount * c.max : c.max
+          if (current > requiredMax)
+            return {
+              code: 'RESOURCE_CONSTRAINT',
+              reason: `too much ${label} for ${parentAmount} ${parent.id}: max allowed ${requiredMax}, requested ${current}`
+            }
+        }
+      }
+    }
+    return null
+  }
+
+  // Aggregate constraints sum each parent's contribution into one shared single-`id` target.
+  const aggregate = (): ConstraintFailure => {
+    const summedMin = new Map<string, number>()
+    const summedMax = new Map<string, number>()
+    for (const parent of envResources) {
+      if (!parent.constraints?.length) continue
+      const parentAmount = amountOf(parent.id)
+      if (parentAmount <= 0) continue
+      for (const c of parent.constraints) {
+        if (!c.aggregate || c.id === undefined) continue
+        const perUnit = c.perUnit !== false
+        if (c.min !== undefined)
+          summedMin.set(
+            c.id,
+            (summedMin.get(c.id) ?? 0) + (perUnit ? parentAmount * c.min : c.min)
+          )
+        if (c.max !== undefined)
+          summedMax.set(
+            c.id,
+            (summedMax.get(c.id) ?? 0) + (perUnit ? parentAmount * c.max : c.max)
+          )
+      }
+    }
+    for (const [targetId, requiredMin] of summedMin) {
+      if (amountOf(targetId) < requiredMin) {
+        const targetMax = maxOf(targetId)
+        if (requiredMin > targetMax)
+          return {
+            code: 'RESOURCE_CONSTRAINT',
+            reason: `aggregate constraint requires at least ${requiredMin} ${targetId}, but max is ${targetMax}`
+          }
+        setAmount(targetId, requiredMin)
+      }
+    }
+    for (const [targetId, requiredMax] of summedMax) {
+      if (amountOf(targetId) > requiredMax)
+        return {
+          code: 'RESOURCE_CONSTRAINT',
+          reason: `too much ${targetId}: aggregate max allowed ${requiredMax}, requested ${amountOf(targetId)}`
+        }
+    }
+    return null
+  }
+
+  const failure = direct('min') ?? aggregate() ?? direct('max')
+  if (failure) return failure
+  return { resources: out.filter((r) => r.amount > 0) }
 }
 
 /**
@@ -367,7 +571,9 @@ export function planServiceOnEnv<T = unknown>(
   let gpu: ServiceEnvPlan<T>['gpu'] = null
   let shortfalls: ServiceEnvPlan<T>['shortfalls'] = []
   if (request.resources) {
-    ;({ resources } = request)
+    const normalized = normalizeExplicitResources(env.resources ?? [], request.resources)
+    if ('code' in normalized) return reject(normalized.code, normalized.reason)
+    ;({ resources } = normalized)
   } else {
     const envResources = env.resources ?? []
     const sizing = sizeSharedResources(envResources, request.requirements)
@@ -376,6 +582,22 @@ export function planServiceOnEnv<T = unknown>(
         'SHARED_RESOURCES',
         "insufficient cpu/ram/disk for the template's recommended resources"
       )
+    // sizeSharedResources only sizes the ids the template declares. The node, though,
+    // force-books every non-GPU resource with min > 0 that a request leaves out and bills it
+    // (the same rule the GPU block below applies to mandatory GPUs), so a template that omits
+    // cpu/ram/disk would otherwise make `resources` and `cost` understate the real booking.
+    // Add those mandatory shared resources at their min here. (GPUs are handled separately.)
+    const sharedRequests = [...sizing.requests]
+    for (const res of envResources) {
+      if (res.type === 'gpu' || (res.min ?? 0) <= 0 || res.id in sizing.amounts) continue
+      const amount = Math.ceil(res.min ?? 0)
+      if (grantableAmount(res) < amount)
+        return reject(
+          'SHARED_RESOURCES',
+          `environment force-books ${res.id} (min ${res.min ?? 0}) that cannot be granted now`
+        )
+      sharedRequests.push({ id: res.id, amount })
+    }
     const fees: Record<string, number> = {}
     const schedule = schedules.find((f) => f.feeToken === paymentToken)
     for (const p of schedule?.prices ?? []) fees[p.id] = Number(p.price)
@@ -422,7 +644,7 @@ export function planServiceOnEnv<T = unknown>(
       )
       if (group.ok === false) return reject('GPU_LAYOUT', group.reason)
     }
-    resources = [...sizing.requests, ...gpuRequests]
+    resources = [...sharedRequests, ...gpuRequests]
     ;({ shortfalls } = sizing)
     if (cheapest.layout && cheapest.groupKey !== null)
       gpu = {
@@ -431,6 +653,13 @@ export function planServiceOnEnv<T = unknown>(
         groupKey: cheapest.groupKey
       }
   }
+
+  // Settle the environment's cross-resource constraints (e.g. a GPU requiring N cpu) exactly as
+  // the node does, on the final request of either path. A no-op when nothing declares one, so it
+  // only engages for environments that carry `constraints`.
+  const constrained = applyResourceConstraints(env, resources)
+  if ('code' in constrained) return reject(constrained.code, constrained.reason)
+  ;({ resources } = constrained)
 
   const cost = estimateServiceCost(env, chainId, paymentToken, resources, durationSeconds)
   if (cost === null)
