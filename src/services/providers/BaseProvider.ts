@@ -29,6 +29,10 @@ import {
   NodeMetricsSnapshot,
   NodeMetricsHistoryResult,
   NodeLogEntry,
+  NodeAdminJobStatus,
+  IndexingThreadAction,
+  CollectFeesParams,
+  CollectFeesResult,
   PersistentStorageAccessList,
   PersistentStorageBucket,
   PersistentStorageCreateBucketRequest,
@@ -47,10 +51,20 @@ import {
   NodeP2P,
   CompleteSignature,
   SignerOrAuthTokenOrSignature,
+  AuthTokenOptions,
+  AuthTokenPolicy,
   EscrowEventRecord,
-  EscrowEventsFilter
+  EscrowEventsFilter,
+  SearchQuery,
+  QueryResult
 } from '../../@types/index.js'
-import { type DDO, type ValidateMetadata } from '@oceanprotocol/ddo-js'
+import {
+  DDOManager,
+  type Asset,
+  type DDO,
+  type ValidateMetadata
+} from '@oceanprotocol/ddo-js'
+import { sleep } from '../../utils/General.js'
 import fetch from 'cross-fetch'
 import { LoggerInstance } from '../../utils/Logger.js'
 import { decodeJwt } from '../../utils/Jwt.js'
@@ -86,6 +100,19 @@ export async function getConsumerAddress(
   if (typeof signerOrAuthToken === 'string') return decodeJwt(signerOrAuthToken).address
 
   return signerOrAuthToken.getAddress()
+}
+
+/** Mutating admin commands are signature-only on the node: an auth token can never authorize one.
+ *  (The read-only FETCH_CONFIG / GET_LOGS accept a scoped token and must NOT call this.) */
+export function assertAdminSigner(
+  signerOrAuthToken: SignerOrAuthTokenOrSignature,
+  command: string
+): void {
+  if (typeof signerOrAuthToken === 'string') {
+    throw new Error(
+      `Admin command "${command}" requires a signer: auth tokens are not accepted`
+    )
+  }
 }
 
 export async function getSignature(
@@ -824,12 +851,43 @@ export class BaseProvider {
     )
   }
 
+  /**
+   * Mint a JWT auth token.
+   *
+   * BREAKING (v10): this now mints a **node-scoped v2 token** and **requires an explicit
+   * `validUntil`** (epoch ms) in `options` — an old no-arg `generateAuthToken(consumer, nodeUri)`
+   * call throws. It also verifies the node's identity (OJ-03) before signing. Scope a token with
+   * `{ audience, scope, validUntil }`, or pass `{ audience: 'any', validUntil }` for an unrestricted
+   * token. To mint WITH cancellation, pass `options` 3rd and the `AbortSignal` 4th —
+   * `generateAuthToken(consumer, nodeUri, { validUntil }, signal)`. A bare `AbortSignal` is still
+   * accepted as the 3rd argument for backward compatibility (disambiguated by
+   * `normalizeAuthTokenArgs`), but on its own it supplies no `validUntil`, so that signal-only form
+   * can no longer mint a v2 token — it throws.
+   */
   public async generateAuthToken(
     consumer: Signer,
     nodeUri: OceanNode,
+    options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<string> {
-    return this.getImpl(nodeUri).generateAuthToken(consumer, nodeUri, signal)
+    return this.getImpl(nodeUri).generateAuthToken(consumer, nodeUri, options, signal)
+  }
+
+  /**
+   * Read the node's auth-token policy (plan §10.3) so apps/UIs can show what the node
+   * requires/accepts (max lifetime, cross-node federation, revocation posture) before minting or
+   * presenting a token. Throws when the node is unreachable (status is null); returns `undefined`
+   * only when the node responded but predates scoped tokens (no `authTokenPolicy`).
+   */
+  public async getNodeAuthTokenPolicy(
+    nodeUri: OceanNode,
+    signal?: AbortSignal
+  ): Promise<AuthTokenPolicy | undefined> {
+    const status = await this.getImpl(nodeUri).getNodeStatus(nodeUri, signal)
+    if (!status) {
+      throw new Error('Could not reach node to read its auth-token policy')
+    }
+    return status.authTokenPolicy
   }
 
   public async generateSignedAuthToken(
@@ -862,9 +920,10 @@ export class BaseProvider {
   public async resolveDdo(
     nodeUri: OceanNode,
     did: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authorization?: string
   ): Promise<any> {
-    return this.getImpl(nodeUri).resolveDdo(nodeUri, did, signal)
+    return this.getImpl(nodeUri).resolveDdo(nodeUri, did, signal, authorization)
   }
 
   public async validateDdo(
@@ -874,6 +933,38 @@ export class BaseProvider {
     signal?: AbortSignal
   ): Promise<ValidateMetadata> {
     return this.getImpl(nodeUri).validateDdo(nodeUri, ddo, signerOrAuthToken, signal)
+  }
+
+  public async query(
+    nodeUri: OceanNode,
+    request: SearchQuery,
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult> {
+    return this.getImpl(nodeUri).query(nodeUri, request, signal, authorization)
+  }
+
+  /** Waits for the DDO (or its `txid` update); null after `maxRetries` (max 500). */
+  public async waitForIndexer(
+    nodeUri: OceanNode,
+    did: string,
+    txid?: string,
+    signal?: AbortSignal,
+    interval: number = 30000,
+    maxRetries: number = 100,
+    authorization?: string
+  ): Promise<Asset> {
+    for (let attempt = 0; attempt < Math.min(maxRetries, 500); attempt++) {
+      try {
+        const ddo = await this.resolveDdo(nodeUri, did, signal, authorization)
+        if (ddo?.version) {
+          const { indexedMetadata } = DDOManager.getDDOClass(ddo).getAssetFields()
+          if (!txid || indexedMetadata?.event?.txid === txid) return ddo as Asset
+        }
+      } catch {}
+      await sleep(interval)
+    }
+    return null
   }
 
   public async isValidProvider(url: OceanNode, signal?: AbortSignal): Promise<boolean> {
@@ -951,11 +1042,192 @@ export class BaseProvider {
     )
   }
 
+  /**
+   * Stops the node process. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * The node replies, then calls process.exit() about 2 seconds later; it only comes back if a
+   * supervisor restarts it. Over P2P, a transport error after the command was sent can mean the
+   * node has already stopped.
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<void>}
+   */
+  public async stopNode(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return this.getImpl(nodeUri).stopNode(nodeUri, signerOrAuthToken, signal)
+  }
+  /**
+   * Stops a compute job of any owner (admin override of `computeStop`). Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {string} jobId - Composite `<clusterHash>-<jobId>`; the node answers 400 without a `-`.
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<any>} The node's reply.
+   */
+  public async adminStopJob(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    jobId: string,
+    signal?: AbortSignal
+  ): Promise<any> {
+    return this.getImpl(nodeUri).adminStopJob(nodeUri, signerOrAuthToken, jobId, signal)
+  }
+  /**
+   * Reindexes a single transaction. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {number} chainId - A chain the node supports and indexes.
+   * @param {string} txId - Transaction hash (`0x` + 64 hex chars; validated by the node).
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<NodeAdminJobStatus>} The node's job descriptor.
+   */
+  public async reindexTx(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    chainId: number,
+    txId: string,
+    signal?: AbortSignal
+  ): Promise<NodeAdminJobStatus> {
+    return this.getImpl(nodeUri).reindexTx(
+      nodeUri,
+      signerOrAuthToken,
+      chainId,
+      txId,
+      signal
+    )
+  }
+  /**
+   * Reindexes a chain. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * Without `block` the node reindexes from the deployment block, which stalls indexing for a while.
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {number} chainId - A chain the node supports and indexes.
+   * @param {number} [block] - Block to start from; omit for the deployment block (0 is sent as 0).
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<NodeAdminJobStatus>} The node's job descriptor.
+   */
+  public async reindexChain(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    chainId: number,
+    block?: number,
+    signal?: AbortSignal
+  ): Promise<NodeAdminJobStatus> {
+    return this.getImpl(nodeUri).reindexChain(
+      nodeUri,
+      signerOrAuthToken,
+      chainId,
+      block,
+      signal
+    )
+  }
+  /**
+   * Starts or stops the node's indexing thread. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {IndexingThreadAction} action - `START_THREAD` or `STOP_THREAD`.
+   * @param {number} [chainId] - Chain to act on; omit to act on every chain.
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<void>}
+   */
+  public async handleIndexingThread(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    action: IndexingThreadAction,
+    chainId?: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    return this.getImpl(nodeUri).handleIndexingThread(
+      nodeUri,
+      signerOrAuthToken,
+      action,
+      chainId,
+      signal
+    )
+  }
+  /**
+   * Transfers collected node fees to a destination address. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * Omitting `tokenAmount` sweeps the node's whole balance of the token; `0` transfers zero.
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {CollectFeesParams} params - chainId, tokenAddress, destinationAddress, optional tokenAmount.
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<CollectFeesResult>} The transaction hash and a message.
+   */
+  public async collectFees(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    params: CollectFeesParams,
+    signal?: AbortSignal
+  ): Promise<CollectFeesResult> {
+    return this.getImpl(nodeUri).collectFees(nodeUri, signerOrAuthToken, params, signal)
+  }
+  /**
+   * Fetches one node log entry by id. Admin only: accepts a signer or a scoped auth token (the token's `scope` must include this command, and its address must be an allowed admin).
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer or scoped auth token.
+   * @param {string} logId - The log entry id.
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<NodeLogEntry>} The log entry.
+   */
+  public async getNodeLog(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    logId: string,
+    signal?: AbortSignal
+  ): Promise<NodeLogEntry> {
+    return this.getImpl(nodeUri).getNodeLog(nodeUri, signerOrAuthToken, logId, signal)
+  }
+  /**
+   * Fetches the node's configuration (secrets are masked by the node). Admin only: accepts a signer or a scoped auth token (the token's `scope` must include this command, and its address must be an allowed admin).
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer or scoped auth token.
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<Record<string, any>>} The node configuration.
+   */
+  public async getNodeConfig(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signal?: AbortSignal
+  ): Promise<Record<string, any>> {
+    return this.getImpl(nodeUri).getNodeConfig(nodeUri, signerOrAuthToken, signal)
+  }
+  /**
+   * Updates the node's configuration. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
+   * The node shallow-merges the top-level keys over its config file, validates, writes the file,
+   * reloads and re-adds C2D engines. A `keys` block replaces the node's keys wholesale.
+   * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
+   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {Record<string, any>} config - Top-level config keys to set.
+   * @param {AbortSignal} [signal] - An optional abort signal.
+   * @returns {Promise<Record<string, any>>} The node's reply.
+   */
+  public async setNodeConfig(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    config: Record<string, any>,
+    signal?: AbortSignal
+  ): Promise<Record<string, any>> {
+    return this.getImpl(nodeUri).setNodeConfig(nodeUri, signerOrAuthToken, config, signal)
+  }
+
+  /**
+   * @param detailed when true, requests the node's DETAILED status (adds `indexer`,
+   * `c2dClusters`, `supportedSchemas`). Basic status (the default) stays cheap and returns
+   * `indexer: []`. Mirrors ocean-node's `status` vs `detailedStatus` split.
+   */
   public async getNodeStatus(
     nodeUri: OceanNode,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    detailed: boolean = false
   ): Promise<NodeStatus> {
-    return this.getImpl(nodeUri).getNodeStatus(nodeUri, signal)
+    // The impl signature is (nodeUri, signal, clientChallenge?, detailed). The public facade never
+    // issues an OJ-03 challenge (only generateAuthToken does, directly on the impl), so clientChallenge
+    // is omitted here and `detailed` is forwarded in the 4th slot.
+    return this.getImpl(nodeUri).getNodeStatus(nodeUri, signal, undefined, detailed)
   }
 
   public async getNodeJobs(
@@ -1445,6 +1717,11 @@ export class BaseProvider {
     )
   }
 
+  /**
+   * @deprecated Use {@link getNodeConfig}, which signs internally — pass the credential
+   * directly instead of a pre-signed payload:
+   * `getNodeConfig(nodeUri, adminSignerOrAuthToken)`.
+   */
   public async fetchConfig(
     nodeUri: OceanNode,
     payload: Record<string, any>
@@ -1452,6 +1729,11 @@ export class BaseProvider {
     return this.p2pProvider.fetchConfig(nodeUri, payload)
   }
 
+  /**
+   * @deprecated Use {@link setNodeConfig}, which signs internally — pass the credential and
+   * the config separately instead of a single pre-signed payload:
+   * `setNodeConfig(nodeUri, adminSigner, { unsafeURLs: [] })`.
+   */
   public async pushConfig(
     nodeUri: OceanNode,
     payload: Record<string, any>

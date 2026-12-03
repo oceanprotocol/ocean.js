@@ -1,7 +1,7 @@
 import { Signer, isAddress } from 'ethers'
 import { LoggerInstance } from '../../utils/Logger.js'
 import { OceanNodeProviderError } from '../../utils/ProviderErrors.js'
-import { redactSensitiveFields } from '../../utils/General.js'
+import { redactSensitiveFields, buildCollectFeesParams } from '../../utils/General.js'
 import {
   StorageObject,
   FileInfo,
@@ -22,6 +22,10 @@ import {
   NodeStatus,
   NodeComputeJob,
   NodeLogEntry,
+  NodeAdminJobStatus,
+  IndexingThreadAction,
+  CollectFeesParams,
+  CollectFeesResult,
   NodeMetricsSnapshot,
   NodeMetricsHistoryResult,
   PersistentStorageAccessList,
@@ -42,18 +46,27 @@ import {
   SignerOrAuthTokenOrSignature,
   CompleteSignature,
   EscrowEventRecord,
-  EscrowEventsFilter
+  EscrowEventsFilter,
+  SearchQuery,
+  QueryResult
 } from '../../@types/index.js'
-import { PROTOCOL_COMMANDS } from '../../@types/Provider.js'
+import { PROTOCOL_COMMANDS, AuthTokenOptions } from '../../@types/Provider.js'
 import { type DDO, type ValidateMetadata } from '@oceanprotocol/ddo-js'
 import { eciesencrypt } from '../../utils/eciesencrypt.js'
+import { signRequest } from '../../utils/SignatureUtils.js'
+import { prepareAuthTokenRequest, normalizeAuthTokenArgs } from '../../utils/AuthToken.js'
+import {
+  generateClientChallenge,
+  resolveVerifiedIssuer
+} from '../../utils/NodeIdentity.js'
 import { responseBodyToAsyncIterable } from '../../utils/bytes.js'
 import { assertServiceResultTarget } from './serviceResult.js'
 import {
   getConsumerAddress,
   getSignature,
   getAuthorization,
-  isAgentSignature
+  isAgentSignature,
+  assertAdminSigner
 } from './BaseProvider.js'
 import { type P2PRequestBodyStream } from './P2pProvider.js'
 
@@ -65,6 +78,15 @@ export class HttpProvider {
   // Strips any trailing slash(es) from nodeUri so a route can just be appended to it.
   private baseUrl(nodeUri: string): string {
     return nodeUri.replace(/\/+$/, '')
+  }
+
+  // `getNodeStatus` swallows a fetch AbortError into a null id, so when the signal has
+  // already fired the missing-peerId branch would otherwise mask the cancellation behind
+  // a generic error. Re-derive the abort from the signal and surface its reason instead.
+  private throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error('The operation was aborted.')
+    }
   }
 
   private async getSignedCommandParams(
@@ -89,40 +111,50 @@ export class HttpProvider {
     }
     const consumerAddress = await getConsumerAddress(signerOrAuthToken)
     const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
-    const signature = await getSignature(signerOrAuthToken, nonce, command)
+    // Bind the target node's peerId into the signed message (anti-replay): a signature made for
+    // one node cannot be replayed against another. The node verifies every command this way.
+    const issuerPeerId = (await this.getNodeStatus(nodeUri, signal))?.id
+    if (!issuerPeerId) {
+      this.throwIfAborted(signal)
+      throw new Error('Could not resolve node peerId for signature.')
+    }
+    const signature = await getSignature(signerOrAuthToken, nonce, command, issuerPeerId)
     if (!signature) throw new Error(`Could not sign ${command} request.`)
     return { consumerAddress, nonce, signature }
   }
 
-  /**
-   * Returns the node's root info document (nodeId, chainIds, providerAddress, nodePublicKey, ...).
-   * @param {string} nodeUri - the provider url
-   * @return {Promise<any>}
-   */
-  private async getNodeInfo(nodeUri: string, authorization?: string): Promise<any> {
-    try {
-      const info = await this.getData(nodeUri, authorization)
-      return await info.json()
-    } catch (e) {
-      LoggerInstance.error('Finding the node info failed:', e)
-      throw new Error('HTTP request failed calling Provider')
-    }
-  }
-
-  public async getNodeStatus(nodeUri: string, signal?: AbortSignal): Promise<NodeStatus> {
-    const path = this.baseUrl(nodeUri) + '/directCommand'
+  public async getNodeStatus(
+    nodeUri: string,
+    signal?: AbortSignal,
+    // OJ-03 (plan §8.1): when provided, the node answers with `signedChallenge` proving it controls
+    // its peerId. Backward compatible — omitted ⇒ today's response.
+    clientChallenge?: string,
+    detailed: boolean = false
+  ): Promise<NodeStatus> {
+    // The root endpoint is the HTTP alias of the `status` command (ocean-node #1622):
+    // GET / returns the full node status object (id, publicKey, address, provider[], ...).
+    // `?detailed=true` opts into the extended status (indexer + c2dClusters + supportedSchemas);
+    // basic status (the default) returns `indexer: []` and never reads the node's metadata DB.
+    // `?clientChallenge=…` opts into the OJ-03 identity proof — status moved to a GET (no body),
+    // so the challenge that used to ride the POST body is now a query param.
+    const params = new URLSearchParams()
+    if (detailed) params.set('detailed', 'true')
+    if (clientChallenge) params.set('clientChallenge', clientChallenge)
+    const query = params.toString()
+    const path = this.baseUrl(nodeUri) + '/' + (query ? `?${query}` : '')
     try {
       const response = await fetch(path, {
-        method: 'POST',
+        method: 'GET',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: PROTOCOL_COMMANDS.STATUS }),
         signal
       })
-      if (response?.ok) return response.json()
-      return null
+      if (!response?.ok) {
+        throw new Error(`Node status request failed with HTTP ${response?.status}`)
+      }
+      return response.json()
     } catch (e) {
       LoggerInstance.error('getNodeStatus failed:', e)
-      return null
+      throw e
     }
   }
 
@@ -271,8 +303,11 @@ export class HttpProvider {
    * @return {string} The node public key
    */
   private async getNodePublicKey(nodeUri: string): Promise<string> {
-    const nodeInfo = await this.getNodeInfo(nodeUri)
-    return nodeInfo.nodePublicKey
+    const status = await this.getNodeStatus(nodeUri)
+    if (!status?.publicKey) {
+      throw new Error('Node status did not include a publicKey; cannot encrypt payload.')
+    }
+    return status.publicKey
   }
 
   /**
@@ -1185,40 +1220,58 @@ export class HttpProvider {
     return responseBodyToAsyncIterable(response.body)
   }
 
-  /** Generates an auth token
+  /** Generates an auth token.
+   *
+   * By default (plan §10.1) this now mints a **node-scoped v2 token** proving the issuer identity
+   * first (OJ-03) and requiring an explicit `validUntil`. BREAKING: a call with no `options` (or
+   * only a `signal`) now throws unless `validUntil` is supplied in `options`. Pass
+   * `{ audience: 'any', validUntil }` to mint an unrestricted token (old behaviour).
+   *
    * @param {Signer} consumer consumer Signer wallet object
    * @param {string} nodeUri The URI of the provider we want to query
-   * @param {AbortSignal} signal abort signal
+   * @param {AuthTokenOptions} [options] audience / scope / validUntil / allowUnverifiedIssuer.
+   *        For backward compatibility an AbortSignal may be passed here instead.
+   * @param {AbortSignal} [signal] abort signal
    * @return {Promise<string>}
    */
   public async generateAuthToken(
     consumer: Signer,
     nodeUri: string,
+    options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<string> {
+    // Backward compat: old call sites pass `(consumer, nodeUri, signal)`.
+    const { opts, abortSignal } = normalizeAuthTokenArgs(options, signal)
     const consumerAddress = await consumer.getAddress()
     const url = this.baseUrl(nodeUri) + '/api/services/auth/token'
-    const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
+    const nonce = (
+      (await this.getNonce(nodeUri, consumerAddress, abortSignal)) + 1
+    ).toString()
 
-    const issuerPeerId = (await this.getNodeStatus(nodeUri, signal))?.id
-    if (!issuerPeerId) throw new Error('Could not resolve node peerId for signature.')
-    const signature = await getSignature(
-      consumer,
+    // OJ-03: fetch status WITH a fresh challenge and verify the issuer identity before signing.
+    const clientChallenge = generateClientChallenge()
+    const status = await this.getNodeStatus(nodeUri, abortSignal, clientChallenge)
+    // getNodeStatus swallows a fetch AbortError into a null status; surface the real abort
+    // reason before resolveVerifiedIssuer masks it as a generic verification failure.
+    this.throwIfAborted(abortSignal)
+    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge, opts)
+
+    const prepared = prepareAuthTokenRequest({
+      consumerAddress,
       nonce,
-      PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN,
-      issuerPeerId
-    )
+      issuerPeerId,
+      options: opts,
+      maxTokenLifetime: status?.authTokenPolicy?.maxTokenLifetime
+    })
+    // The consumer is always a Signer here, so sign the prepared message directly.
+    const signature = await signRequest(consumer, prepared.message)
 
     try {
       const response = await fetch(url, {
         method: 'POST',
-        body: JSON.stringify({
-          address: consumerAddress,
-          signature,
-          nonce
-        }),
+        body: JSON.stringify({ ...prepared.body, signature }),
         headers: { 'Content-Type': 'application/json' },
-        signal
+        signal: abortSignal
       })
 
       if (!response?.ok) {
@@ -1252,10 +1305,21 @@ export class HttpProvider {
     const url = this.baseUrl(nodeUri) + '/api/services/auth/token/invalidate'
     const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
 
+    // The node binds EVERY signed command's message to its own peerId (OJ-03), not just
+    // createAuthToken. Resolve + verify the issuer peerId and include it in the signed message,
+    // or the node reconstructs `address+nonce+command+peerId` and rejects our empty-peerId signature.
+    const clientChallenge = generateClientChallenge()
+    const status = await this.getNodeStatus(nodeUri, signal, clientChallenge)
+    // getNodeStatus swallows a fetch AbortError into a null status; surface the real abort
+    // reason before resolveVerifiedIssuer masks it as a generic verification failure.
+    this.throwIfAborted(signal)
+    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge)
+
     const signature = await getSignature(
       consumer,
       nonce,
-      PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN
+      PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN,
+      issuerPeerId
     )
 
     try {
@@ -1299,7 +1363,13 @@ export class HttpProvider {
       })
       if (response?.ok) {
         const params = await response.json()
-        if (params && (params.providerAddress || params.providerAddresses)) return true
+        // Post #1622 the root endpoint returns the status shape, whose node ETH address
+        // is `address`; older nodes used `providerAddress`/`providerAddresses`.
+        if (
+          params &&
+          (params.address || params.providerAddress || params.providerAddresses)
+        )
+          return true
       }
       return false
     } catch (error) {
@@ -1458,11 +1528,12 @@ export class HttpProvider {
       PROTOCOL_COMMANDS.GET_LOGS,
       signal
     )
-    let url = logsUrl + `?startTime=${startTime}&endTime=${endTime}`
-    if (maxLogs) url += `&maxLogs=${maxLogs}`
-    if (moduleName) url += `&moduleName=${moduleName}`
-    if (level) url += `&level=${level}`
-    if (page) url += `&page=${page}`
+    const query = new URLSearchParams({ startTime, endTime })
+    if (maxLogs) query.set('maxLogs', String(maxLogs))
+    if (moduleName) query.set('moduleName', moduleName)
+    if (level) query.set('level', level)
+    if (page) query.set('page', String(page))
+    const url = `${logsUrl}?${query.toString()}`
 
     let response
     try {
@@ -1514,6 +1585,232 @@ export class HttpProvider {
       body = JSON.parse(text)
     } catch {}
     return new OceanNodeProviderError(body, response.status, text)
+  }
+
+  /**
+   * Sends a signed (or, for read-only commands, token-authenticated) admin command through
+   * POST /directCommand. Returns the parsed JSON reply, or the raw text when the reply is not
+   * JSON ("OK"). Throws OceanNodeProviderError on a non-2xx reply (the body is plain text there).
+   *
+   * @param allowAuthToken - false (default) for mutating admin commands: a string auth token is
+   *   rejected up front. true for the read-only commands (FETCH_CONFIG, GET_LOGS): a JWT is accepted
+   *   and sent in the Authorization header; getSignedCommandParams then returns an undefined
+   *   nonce/signature and no peerId round-trip happens (the token carries the auth).
+   */
+  private async sendAdminCommand(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    command: string,
+    params: Record<string, any>,
+    signal?: AbortSignal,
+    allowAuthToken = false
+  ): Promise<any> {
+    if (!allowAuthToken) assertAdminSigner(signerOrAuthToken, command)
+    const { consumerAddress, nonce, signature } = await this.getSignedCommandParams(
+      nodeUri,
+      signerOrAuthToken,
+      command,
+      signal
+    )
+    // For a signer this is undefined and the body signature authenticates; for a read-only token
+    // it is the raw JWT (getAuthorization adds no "Bearer " prefix) and nonce/signature are
+    // undefined.
+    const authHeader = this.getAuthorization(signerOrAuthToken)
+    let response
+    try {
+      response = await fetch(this.baseUrl(nodeUri) + '/directCommand', {
+        method: 'POST',
+        // The `/directCommand` dispatcher authenticates off the parsed request body, so a
+        // read-only token must ride IN the body as `authorization` (exactly as the P2P
+        // transport sends it) — the Authorization header alone is not read for this route, and
+        // the node would otherwise fall through to demanding nonce/address/signature. The
+        // header is kept too for any middleware that reads it. For a signer `authHeader` is
+        // undefined, so nothing is added and the body signature authenticates as before.
+        body: JSON.stringify({
+          command,
+          ...params,
+          address: consumerAddress,
+          nonce,
+          signature,
+          ...(authHeader ? { authorization: authHeader } : {})
+        }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authHeader ? { Authorization: authHeader } : {})
+        },
+        signal
+      })
+    } catch (e) {
+      LoggerInstance.error(`Admin command ${command} failed:`)
+      LoggerInstance.error(e)
+      throw new Error('HTTP request failed calling Provider')
+    }
+    if (!response?.ok) {
+      const error = await this.toProviderError(response)
+      LoggerInstance.error(
+        `Admin command ${command} failed: `,
+        response.status,
+        error.body
+      )
+      throw error
+    }
+    const text = await response.text()
+    try {
+      return JSON.parse(text)
+    } catch {
+      return text
+    }
+  }
+
+  /** Admin: stops the node process (mutating, signer only). The node exits about 2 seconds after replying. */
+  public async stopNode(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.STOP_NODE,
+      {},
+      signal
+    )
+  }
+
+  /** Admin: stops a compute job of any owner. `jobId` is `<clusterHash>-<jobId>` (mutating, signer only). */
+  public async adminStopJob(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    jobId: string,
+    signal?: AbortSignal
+  ): Promise<any> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.STOP_JOB,
+      { jobId },
+      signal
+    )
+  }
+
+  /** Admin: reindexes one transaction (mutating, signer only). */
+  public async reindexTx(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    chainId: number,
+    txId: string,
+    signal?: AbortSignal
+  ): Promise<NodeAdminJobStatus> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.REINDEX_TX,
+      { chainId, txId },
+      signal
+    )
+  }
+
+  /** Admin: reindexes a chain, optionally from `block` (mutating, signer only). */
+  public async reindexChain(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    chainId: number,
+    block?: number,
+    signal?: AbortSignal
+  ): Promise<NodeAdminJobStatus> {
+    const params: Record<string, any> = { chainId }
+    if (block !== undefined && block !== null) params.block = block
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.REINDEX_CHAIN,
+      params,
+      signal
+    )
+  }
+
+  /** Admin: starts or stops the indexing thread, optionally for one chain (mutating, signer only). */
+  public async handleIndexingThread(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    action: IndexingThreadAction,
+    chainId?: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const params: Record<string, any> = { action }
+    if (chainId !== undefined && chainId !== null) params.chainId = chainId
+    await this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.HANDLE_INDEXING_THREAD,
+      params,
+      signal
+    )
+  }
+
+  /** Admin: transfers collected fees; omitting `tokenAmount` sweeps the balance (mutating, signer only). */
+  public async collectFees(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    p: CollectFeesParams,
+    signal?: AbortSignal
+  ): Promise<CollectFeesResult> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.COLLECT_FEES,
+      buildCollectFeesParams(p),
+      signal
+    )
+  }
+
+  /** Admin: fetches one log entry by id (read-only: accepts a signer or a scoped auth token). */
+  public async getNodeLog(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    logId: string,
+    signal?: AbortSignal
+  ): Promise<NodeLogEntry> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.GET_LOGS,
+      { logId },
+      signal,
+      true
+    )
+  }
+
+  /** Admin: fetches the node config (read-only: accepts a signer or a scoped auth token). */
+  public async getNodeConfig(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signal?: AbortSignal
+  ): Promise<Record<string, any>> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.FETCH_CONFIG,
+      {},
+      signal,
+      true
+    )
+  }
+
+  /** Admin: shallow-merges `config` into the node config (mutating, signer only). */
+  public async setNodeConfig(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    config: Record<string, any>,
+    signal?: AbortSignal
+  ): Promise<Record<string, any>> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.PUSH_CONFIG,
+      { config },
+      signal
+    )
   }
 
   /**
@@ -1619,12 +1916,16 @@ export class HttpProvider {
   public async resolveDdo(
     nodeUri: string,
     did: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authorization?: string
   ): Promise<any> {
-    const path = nodeUri + '/api/aquarius/assets/ddo/' + did
+    const path = this.baseUrl(nodeUri) + '/api/ddo/' + did
     const response = await fetch(path, {
       method: 'GET',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authorization ? { Authorization: authorization } : {})
+      },
       signal
     })
     if (response.ok) return response.json()
@@ -1649,7 +1950,7 @@ export class HttpProvider {
     )
 
     const authHeader = this.getAuthorization(signerOrAuthToken)
-    const response = await fetch(`${nodeUri}/api/aquarius/assets/ddo/validate`, {
+    const response = await fetch(`${this.baseUrl(nodeUri)}/api/ddo/validate`, {
       method: 'POST',
       body: JSON.stringify({ ddo, publisherAddress, nonce, signature }),
       headers: {
@@ -1667,14 +1968,25 @@ export class HttpProvider {
     } as ValidateMetadata
   }
 
-  private async getData(url: string, authorization?: string): Promise<Response> {
-    return fetch(url, {
-      method: 'GET',
+  public async query(
+    nodeUri: string,
+    request: SearchQuery,
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult> {
+    const response = await fetch(`${this.baseUrl(nodeUri)}/api/query`, {
+      method: 'POST',
+      body: JSON.stringify(request),
       headers: {
-        'Content-type': 'application/json',
-        Authorization: authorization
-      }
+        'Content-Type': 'application/json',
+        ...(authorization ? { Authorization: authorization } : {})
+      },
+      signal
     })
+    if (!response.ok) {
+      throw new Error(`Query failed: ${response.status} ${await response.text()}`)
+    }
+    return response.json()
   }
 
   public async createPersistentStorageBucket(
@@ -2219,6 +2531,7 @@ export class HttpProvider {
       dockerCmd,
       dockerEntrypoint,
       metadata,
+      secureTls,
       ports
     } = params ?? {}
     const route = this.baseUrl(nodeUri) + '/api/services/serviceRestart'
@@ -2249,6 +2562,7 @@ export class HttpProvider {
         ...(dockerCmd !== undefined ? { dockerCmd } : {}),
         ...(dockerEntrypoint !== undefined ? { dockerEntrypoint } : {}),
         ...(metadata !== undefined ? { metadata } : {}),
+        ...(secureTls !== undefined ? { secureTls } : {}),
         // Port change — independent of REUSE/RESPEC; omitted ⇒ keep current ports. The node
         // reads only `ports` on restart (never the legacy `exposedPorts`).
         ...(ports !== undefined ? { ports } : {})

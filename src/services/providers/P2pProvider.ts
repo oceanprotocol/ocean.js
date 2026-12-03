@@ -13,7 +13,7 @@ import { isLoopback, isPrivate } from '@libp2p/utils'
 import { multiaddr, type Multiaddr } from '@multiformats/multiaddr'
 import { WebSockets, WebSocketsSecure } from '@multiformats/multiaddr-matcher'
 import { Signer, isAddress } from 'ethers'
-import { sleep } from '../../utils/General.js'
+import { sleep, buildCollectFeesParams } from '../../utils/General.js'
 import { LoggerInstance } from '../../utils/Logger.js'
 import { concatUint8Arrays } from '../../utils/bytes.js'
 import {
@@ -68,15 +68,32 @@ import {
   SignerOrAuthTokenOrSignature,
   CompleteSignature,
   EscrowEventRecord,
-  EscrowEventsFilter
+  EscrowEventsFilter,
+  SearchQuery,
+  QueryResult
 } from '../../@types/index.js'
-import { PROTOCOL_COMMANDS, NodeLogEntry } from '../../@types/Provider.js'
+import {
+  PROTOCOL_COMMANDS,
+  NodeLogEntry,
+  NodeAdminJobStatus,
+  IndexingThreadAction,
+  CollectFeesParams,
+  CollectFeesResult,
+  AuthTokenOptions
+} from '../../@types/Provider.js'
+import { signRequest } from '../../utils/SignatureUtils.js'
+import { prepareAuthTokenRequest, normalizeAuthTokenArgs } from '../../utils/AuthToken.js'
+import {
+  generateClientChallenge,
+  resolveVerifiedIssuer
+} from '../../utils/NodeIdentity.js'
 import { type DDO, type ValidateMetadata } from '@oceanprotocol/ddo-js'
 import {
   getConsumerAddress,
   getSignature,
   getAuthorization,
-  isAgentSignature
+  isAgentSignature,
+  assertAdminSigner
 } from './BaseProvider.js'
 import { eciesencrypt } from '../../utils/eciesencrypt.js'
 import { assertServiceResultTarget } from './serviceResult.js'
@@ -1783,8 +1800,53 @@ export class P2pProvider {
     const parts = ma.toString().split('/p2p/')
     if (parts.length <= 1) return null
     // Strip trailing protocol components like /p2p-circuit
-    const raw = parts[parts.length - 1]
-    return raw.split('/')[0] || null
+    const raw = parts[parts.length - 1].split('/')[0]
+    if (!raw) return null
+    // A multiaddr may carry the peerId in a non-canonical multibase (e.g. a CIDv1 base32/base36
+    // form), which `ma.toString()` preserves verbatim. Re-parse so this returns the SAME canonical
+    // `PeerId.toString()` the bare-id / nodeId branches use — and that the node's verifier rebuilds
+    // from its own `getPeerIdString()` — otherwise a signature bound to the raw form is rejected.
+    try {
+      return peerIdFromString(raw).toString()
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Best-effort extraction of the target peerId string from a P2P nodeUri (a bare peerId, a
+   * multiaddr with /p2p/<id>, a NodeP2P.nodeId, or a PeerId object). Returns null when the target
+   * does not carry a peerId (e.g. a bare multiaddr) — the caller then skips the identity match.
+   * Used by generateAuthToken's OJ-03 check to confirm the challenged peer is the one we targeted.
+   */
+  private extractTargetPeerId(nodeUri: OceanNode): string | null {
+    try {
+      if (typeof nodeUri === 'string') {
+        try {
+          const pid = this.peerIdFromMultiaddr(multiaddr(nodeUri))
+          if (pid) return pid
+        } catch {}
+        try {
+          return peerIdFromString(nodeUri).toString()
+        } catch {}
+        return null
+      }
+      if (nodeUri && typeof nodeUri === 'object') {
+        const asNode = nodeUri as NodeP2P
+        if (typeof asNode.nodeId === 'string' && asNode.nodeId) return asNode.nodeId
+        // Otherwise treat it as a libp2p PeerId object: stringify and validate it parses.
+        const asPeer = nodeUri as PeerId
+        if (typeof asPeer.toString === 'function') {
+          const s = asPeer.toString()
+          try {
+            return peerIdFromString(s).toString()
+          } catch {
+            return null
+          }
+        }
+      }
+    } catch {}
+    return null
   }
 
   /**
@@ -2018,7 +2080,10 @@ export class P2pProvider {
 
   private async getNodePublicKey(nodeUri: OceanNode): Promise<string> {
     const status = await this.getNodeStatus(nodeUri)
-    return status?.publicKey
+    if (!status?.publicKey) {
+      throw new Error('Node status did not include a publicKey; cannot encrypt payload.')
+    }
+    return status.publicKey
   }
 
   protected getAuthorization(s: SignerOrAuthTokenOrSignature) {
@@ -2047,8 +2112,62 @@ export class P2pProvider {
     }
     const consumerAddress = await getConsumerAddress(signerOrAuthToken)
     const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
-    const signature = await getSignature(signerOrAuthToken, nonce, command)
+    // Bind the target node's peerId into the signed message (anti-replay): a signature made for
+    // one node cannot be replayed against another. For P2P the nodeUri already carries the
+    // peerId, so derive it directly — no status round-trip needed.
+    let issuerPeerId = this.peerIdFromNodeUri(nodeUri)
+    if (!issuerPeerId) {
+      // The nodeUri carried no peerId (e.g. an address-only multiaddr). libp2p can still
+      // dial it by address, so bind the identity it actually connected to — authenticated
+      // by the Noise handshake and exposed as `connection.remotePeer` — rather than
+      // signing without a peerId. A dial failure propagates (we never sign blind).
+      const dialTimeoutMs = this.p2pConfig.dialTimeout ?? DEFAULT_DIAL_TIMEOUT_MS
+      const dial = timeoutSignal(signal, dialTimeoutMs)
+      try {
+        const connection = await this.getConnection(nodeUri, dial.signal)
+        issuerPeerId = connection.remotePeer.toString()
+      } finally {
+        dial.cleanup()
+      }
+    }
+    if (!issuerPeerId) throw new Error('Could not resolve node peerId for signature.')
+    const signature = await getSignature(signerOrAuthToken, nonce, command, issuerPeerId)
     return { consumerAddress, nonce, signature }
+  }
+
+  /** Extracts the target node's peerId string from a P2P nodeUri (peerId / multiaddr / NodeP2P). */
+  private peerIdFromNodeUri(nodeUri: OceanNode): string | undefined {
+    if (typeof nodeUri === 'string') {
+      try {
+        const pid = this.peerIdFromMultiaddr(multiaddr(nodeUri))
+        if (pid) return pid
+      } catch {}
+      try {
+        return peerIdFromString(nodeUri).toString()
+      } catch {}
+      return undefined
+    }
+    if (typeof nodeUri === 'object' && nodeUri !== null && !Array.isArray(nodeUri)) {
+      if ('nodeId' in nodeUri || 'multiaddress' in nodeUri) {
+        const nodeP2p = nodeUri as NodeP2P
+        if (nodeP2p.nodeId) {
+          try {
+            return peerIdFromString(nodeP2p.nodeId).toString()
+          } catch {}
+        }
+        if (Array.isArray(nodeP2p.multiaddress)) {
+          for (const addr of nodeP2p.multiaddress) {
+            const pid = this.peerIdFromMultiaddr(addr)
+            if (pid) return pid
+          }
+        }
+        return undefined
+      }
+      try {
+        return (nodeUri as PeerId).toString()
+      } catch {}
+    }
+    return undefined
   }
 
   /**
@@ -2201,7 +2320,13 @@ export class P2pProvider {
     body: Record<string, any>,
     signerOrAuthToken?: SignerOrAuthTokenOrSignature | null,
     signal?: AbortSignal,
-    requestBody?: P2PRequestBodyStream
+    requestBody?: P2PRequestBodyStream,
+    // Admin commands opt in: a dial-failure reply ("Cannot connect to peer") must RAISE a typed
+    // error rather than be handed back as a result. Returning the body lets a mutating admin call
+    // (reindex, collectFees, handleIndexingThread, ...) resolve as a false success even though the
+    // peer never reached — and could not apply the command on — the target node. Default false
+    // keeps the general-command contract, where the body is returned so `.error` readers still work.
+    raiseDialFailureAsError: boolean = false
   ): Promise<any> {
     const maxRetries = this.maxRetryAttempts()
     let timeoutRetries = 0
@@ -2218,7 +2343,8 @@ export class P2pProvider {
           signerOrAuthToken,
           signal,
           requestBody,
-          lastAttempt
+          lastAttempt,
+          raiseDialFailureAsError
         )
       } catch (err: any) {
         const type = classifyP2pError(err)
@@ -2229,8 +2355,14 @@ export class P2pProvider {
         if (!isRetryableP2pError(type) || spent) {
           // The peer reported the failure inside a well-formed reply, and with the
           // budget gone the untyped code returned that reply to the caller rather than
-          // raising. Kept, so a consumer reading `.error` off the result still can.
-          if (err instanceof P2pError && err.peerResponse != null) {
+          // raising. Kept, so a consumer reading `.error` off the result still can — except
+          // for an admin command that opted in (see `raiseDialFailureAsError`), which must
+          // surface the typed dial failure instead of a false success.
+          if (
+            err instanceof P2pError &&
+            err.peerResponse != null &&
+            !raiseDialFailureAsError
+          ) {
             return err.peerResponse.value
           }
           throw asP2pCommandError(err, type)
@@ -2253,7 +2385,10 @@ export class P2pProvider {
     signerOrAuthToken?: SignerOrAuthTokenOrSignature | null,
     signal?: AbortSignal,
     requestBody?: P2PRequestBodyStream,
-    lastAttempt: boolean = true
+    lastAttempt: boolean = true,
+    // See sendP2pCommand: when set, a final-attempt "Cannot connect to peer" reply is thrown as a
+    // typed dial_failed error instead of being returned as the command result.
+    raiseDialFailureAsError: boolean = false
   ): Promise<any> {
     // The concurrency slot is owned by `dialAndStream` now — see the comment there.
     // This method only decides *when* to hand it back: at the end of the buffered read
@@ -2432,7 +2567,13 @@ export class P2pProvider {
       }
 
       const errText = (typeof response === 'string' ? response : res?.error) ?? ''
-      if (errText.includes('Cannot connect to peer') && !lastAttempt) {
+      // Throw the typed dial failure when another attempt could still fix it (`!lastAttempt`), or
+      // when an admin caller asked for the failure to be raised rather than returned
+      // (`raiseDialFailureAsError`) — otherwise fall through and hand the body back as before.
+      if (
+        errText.includes('Cannot connect to peer') &&
+        (!lastAttempt || raiseDialFailureAsError)
+      ) {
         // The peer answered, and what it says is that *it* could not reach the node
         // this command was addressed to: a dial failure one hop further out, and the
         // one thing another attempt can plausibly fix.
@@ -2443,7 +2584,8 @@ export class P2pProvider {
         // type — nothing downstream re-reads the wording to decide anything.
         //
         // The slot goes back before the error leaves, so the next attempt queues behind
-        // other callers instead of holding two.
+        // other callers instead of holding two. (On a raised final attempt there is no next
+        // attempt; the `finally` below still resets the stream since `completed` stays false.)
         releaseSlot?.()
         releaseSlot = null
         throw new P2pError('dial_failed', errText, {
@@ -2476,18 +2618,29 @@ export class P2pProvider {
    */
   public async getNodeStatus(
     nodeUri: OceanNode,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    // OJ-03 (plan §9.1): the same challenge-response is used on P2P too.
+    clientChallenge?: string,
+    detailed: boolean = false
   ): Promise<NodeStatus> {
+    // Over P2P the detailed variant is a distinct command: `detailedStatus` adds
+    // indexer + c2dClusters + supportedSchemas, while `status` returns `indexer: []` and skips
+    // the node's metadata-DB reads. Mirrors ocean-node's StatusHandler / DetailedStatusHandler.
+    const command = detailed
+      ? PROTOCOL_COMMANDS.DETAILED_STATUS
+      : PROTOCOL_COMMANDS.STATUS
     try {
+      // `command` carries the detailed/basic choice; `clientChallenge` (OJ-03) rides the body when
+      // present. The two are orthogonal, so the merged call keeps both.
       return await this.sendP2pCommand(
         nodeUri,
-        PROTOCOL_COMMANDS.STATUS,
-        {},
+        command,
+        clientChallenge ? { clientChallenge } : {},
         null,
         signal
       )
     } catch (e) {
-      LoggerInstance.error('P2P getNodeStatus (STATUS) failed:', e)
+      LoggerInstance.error(`P2P getNodeStatus (${command}) failed:`, e)
       throw e
     }
   }
@@ -3322,25 +3475,54 @@ export class P2pProvider {
   public async generateAuthToken(
     consumer: Signer,
     nodeUri: OceanNode,
+    options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<string> {
+    const { opts, abortSignal } = normalizeAuthTokenArgs(options, signal)
     const address = await consumer.getAddress()
-    const nonce = ((await this.getNonce(nodeUri, address, signal)) + 1).toString()
-    const issuerPeerId = (await this.getNodeStatus(nodeUri, signal))?.id
-    if (!issuerPeerId) throw new Error('Could not resolve node peerId for signature.')
-    const signature = await getSignature(
-      consumer,
+    const nonce = ((await this.getNonce(nodeUri, address, abortSignal)) + 1).toString()
+
+    // OJ-03: verify the issuer identity (plan §9.1 — the same challenge-response on P2P too).
+    const clientChallenge = generateClientChallenge()
+    const status = await this.getNodeStatus(nodeUri, abortSignal, clientChallenge)
+    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge, opts)
+
+    // OJ-03 on P2P: the challenge proves whoever answered controls `issuerPeerId`, but confirm that
+    // is the peer we TARGETED — otherwise a peer could relay our challenge to a different node and
+    // return that node's signature, making us sign a token for a peerId we did not mean to trust.
+    // Compare parsed peerIds so base58/CIDv1 encodings still match.
+    const targetPeerId = this.extractTargetPeerId(nodeUri)
+    // Only an explicit `true` bypasses the target match — mirrors resolveVerifiedIssuer, so a stray
+    // truthy value (e.g. a non-empty string) can never silently disable the relay-protection check.
+    if (targetPeerId && opts?.allowUnverifiedIssuer !== true) {
+      let sameTarget: boolean
+      try {
+        sameTarget = peerIdFromString(targetPeerId).equals(peerIdFromString(issuerPeerId))
+      } catch {
+        sameTarget = targetPeerId === issuerPeerId
+      }
+      if (!sameTarget) {
+        throw new Error(
+          'OJ-03: the verified issuer peerId does not match the targeted node; refusing to sign a token.'
+        )
+      }
+    }
+
+    const prepared = prepareAuthTokenRequest({
+      consumerAddress: address,
       nonce,
-      PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN,
-      issuerPeerId
-    )
+      issuerPeerId,
+      options: opts,
+      maxTokenLifetime: status?.authTokenPolicy?.maxTokenLifetime
+    })
+    const signature = await signRequest(consumer, prepared.message)
 
     const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN,
-      { address, signature, nonce },
+      { ...prepared.body, signature },
       null,
-      signal
+      abortSignal
     )
     return result?.token ?? result
   }
@@ -3381,6 +3563,24 @@ export class P2pProvider {
       null,
       signal
     )
+  }
+
+  public async query(
+    nodeUri: OceanNode,
+    request: SearchQuery,
+    signal?: AbortSignal
+  ): Promise<QueryResult> {
+    const result = await this.sendP2pCommand(
+      nodeUri,
+      PROTOCOL_COMMANDS.QUERY,
+      { query: request },
+      null,
+      signal
+    )
+    if (!Array.isArray(result?.results)) {
+      throw new Error(`Query failed: ${JSON.stringify(result)}`)
+    }
+    return result
   }
 
   /**
@@ -3433,10 +3633,17 @@ export class P2pProvider {
   ): Promise<{ success: boolean }> {
     const consumerAddress = await consumer.getAddress()
     const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
+    // The node binds EVERY signed command's message to its own peerId (OJ-03), not just
+    // createAuthToken. Resolve + verify the issuer peerId and include it in the signed message,
+    // or the node reconstructs `address+nonce+command+peerId` and rejects our empty-peerId signature.
+    const clientChallenge = generateClientChallenge()
+    const status = await this.getNodeStatus(nodeUri, signal, clientChallenge)
+    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge)
     const signature = await getSignature(
       consumer,
       nonce,
-      PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN
+      PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN,
+      issuerPeerId
     )
     return this.sendP2pCommand(
       nodeUri,
@@ -3535,6 +3742,199 @@ export class P2pProvider {
   }
 
   /**
+   * Sends a signed (or, for read-only commands, token-authenticated) admin command over P2P.
+   * A node rejection is already thrown by sendP2pCommand as a P2pError with `httpStatus`.
+   * Over P2P, a transport error after the command was sent can mean the node has already
+   * stopped (`stopNode`).
+   *
+   * @param allowAuthToken - false (default) for mutating admin commands: a string auth token is
+   *   rejected up front. true for the read-only commands (FETCH_CONFIG, GET_LOGS).
+   */
+  private async sendAdminCommand(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    command: string,
+    params: Record<string, any>,
+    signal?: AbortSignal,
+    allowAuthToken = false
+  ): Promise<any> {
+    if (!allowAuthToken) assertAdminSigner(signerOrAuthToken, command)
+    const { consumerAddress, nonce, signature } = await this.getSignedCommandParams(
+      nodeUri,
+      signerOrAuthToken,
+      command,
+      signal
+    )
+    // sendP2pCommand already folds `authorization: getAuthorization(signerOrAuthToken)` into the
+    // payload, so a read-only token is carried automatically; passing it as the 4th arg is enough.
+    // raiseDialFailureAsError=true: an admin command that could not reach the node must throw, not
+    // return a "Cannot connect to peer" body that would read as a false success.
+    const reply = await this.sendP2pCommand(
+      nodeUri,
+      command,
+      { ...params, address: consumerAddress, nonce, signature },
+      signerOrAuthToken,
+      signal,
+      undefined,
+      true
+    )
+    // A non-JSON body ("OK", "EXIT OK") comes back as raw bytes.
+    return reply instanceof Uint8Array ? new TextDecoder().decode(reply) : reply
+  }
+
+  /** Admin: stops the node process (mutating, signer only). The node exits about 2 seconds after replying. */
+  public async stopNode(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.STOP_NODE,
+      {},
+      signal
+    )
+  }
+
+  /** Admin: stops a compute job of any owner. `jobId` is `<clusterHash>-<jobId>` (mutating, signer only). */
+  public async adminStopJob(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    jobId: string,
+    signal?: AbortSignal
+  ): Promise<any> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.STOP_JOB,
+      { jobId },
+      signal
+    )
+  }
+
+  /** Admin: reindexes one transaction (mutating, signer only). */
+  public async reindexTx(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    chainId: number,
+    txId: string,
+    signal?: AbortSignal
+  ): Promise<NodeAdminJobStatus> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.REINDEX_TX,
+      { chainId, txId },
+      signal
+    )
+  }
+
+  /** Admin: reindexes a chain, optionally from `block` (mutating, signer only). */
+  public async reindexChain(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    chainId: number,
+    block?: number,
+    signal?: AbortSignal
+  ): Promise<NodeAdminJobStatus> {
+    const params: Record<string, any> = { chainId }
+    if (block !== undefined && block !== null) params.block = block
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.REINDEX_CHAIN,
+      params,
+      signal
+    )
+  }
+
+  /** Admin: starts or stops the indexing thread, optionally for one chain (mutating, signer only). */
+  public async handleIndexingThread(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    action: IndexingThreadAction,
+    chainId?: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const params: Record<string, any> = { action }
+    if (chainId !== undefined && chainId !== null) params.chainId = chainId
+    await this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.HANDLE_INDEXING_THREAD,
+      params,
+      signal
+    )
+  }
+
+  /** Admin: transfers collected fees; omitting `tokenAmount` sweeps the balance (mutating, signer only). */
+  public async collectFees(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    p: CollectFeesParams,
+    signal?: AbortSignal
+  ): Promise<CollectFeesResult> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.COLLECT_FEES,
+      buildCollectFeesParams(p),
+      signal
+    )
+  }
+
+  /** Admin: fetches one log entry by id (read-only: accepts a signer or a scoped auth token). */
+  public async getNodeLog(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    logId: string,
+    signal?: AbortSignal
+  ): Promise<NodeLogEntry> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.GET_LOGS,
+      { logId },
+      signal,
+      true
+    )
+  }
+
+  /** Admin: fetches the node config (read-only: accepts a signer or a scoped auth token). */
+  public async getNodeConfig(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signal?: AbortSignal
+  ): Promise<Record<string, any>> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.FETCH_CONFIG,
+      {},
+      signal,
+      true
+    )
+  }
+
+  /** Admin: shallow-merges `config` into the node config (mutating, signer only). */
+  public async setNodeConfig(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    config: Record<string, any>,
+    signal?: AbortSignal
+  ): Promise<Record<string, any>> {
+    return this.sendAdminCommand(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.PUSH_CONFIG,
+      { config },
+      signal
+    )
+  }
+
+  /** Public, unsigned: returns the node's detailed status. Rethrows on failure. */
+  /**
    * Enables or disables the node's maintenance (drain) mode via P2P. Admin only.
    *
    * While enabled the node rejects new `computeStart`, `freeComputeStart`,
@@ -3560,12 +3960,16 @@ export class P2pProvider {
       PROTOCOL_COMMANDS.SET_MAINTENANCE,
       signal
     )
+    // Admin mutating command: raise a dial failure rather than returning a body that would read
+    // as a successful maintenance toggle (see sendP2pCommand's raiseDialFailureAsError).
     return this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.SET_MAINTENANCE,
       { enabled, signature, nonce, address: consumerAddress },
       signerOrAuthToken,
-      signal
+      signal,
+      undefined,
+      true
     )
   }
 
@@ -3614,6 +4018,7 @@ export class P2pProvider {
   /**
    * Fetch node configuration via P2P. Accepts a pre-signed payload —
    * the caller is responsible for nonce retrieval and signing.
+   * @deprecated Use getNodeConfig
    */
   public async fetchConfig(
     nodeUri: OceanNode,
@@ -3625,6 +4030,7 @@ export class P2pProvider {
   /**
    * Push node configuration via P2P. Accepts a pre-signed payload —
    * the caller is responsible for nonce retrieval and signing.
+   * @deprecated Use setNodeConfig
    */
   public async pushConfig(
     nodeUri: OceanNode,
@@ -4055,6 +4461,7 @@ export class P2pProvider {
       dockerCmd,
       dockerEntrypoint,
       metadata,
+      secureTls,
       ports
     } = params ?? {}
     const authPayload = await this.getSignedCommandParams(
@@ -4080,6 +4487,7 @@ export class P2pProvider {
         ...(dockerCmd !== undefined ? { dockerCmd } : {}),
         ...(dockerEntrypoint !== undefined ? { dockerEntrypoint } : {}),
         ...(metadata !== undefined ? { metadata } : {}),
+        ...(secureTls !== undefined ? { secureTls } : {}),
         // Port change — independent of REUSE/RESPEC; omitted ⇒ keep current ports. The node
         // reads only `ports` on restart (never the legacy `exposedPorts`).
         ...(ports !== undefined ? { ports } : {})

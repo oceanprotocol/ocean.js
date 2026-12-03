@@ -1,5 +1,5 @@
 import { assert } from 'chai'
-import sha256 from 'crypto-js/sha256.js'
+import { createHash } from 'node:crypto'
 import { Signer, toBeHex } from 'ethers'
 import { getAddresses, provider } from '../config.js'
 import {
@@ -10,6 +10,8 @@ import {
   getEventFromTx
 } from '../../src/index.js'
 import { MetadataAndTokenURI } from '../../src/@types/index.js'
+
+const sha256Hex = (input: string) => createHash('sha256').update(input).digest('hex')
 
 describe('NFT', () => {
   let nftOwner: Signer
@@ -551,7 +553,7 @@ describe('NFT', () => {
       '0x123',
       toBeHex(await user2.getAddress()),
       toBeHex(await user2.getAddress()),
-      '0x' + sha256(toBeHex(await user2.getAddress())).toString()
+      '0x' + sha256Hex(toBeHex(await user2.getAddress()))
     )
 
     const metadata = await nftDatatoken.getMetadata(nftAddress)
@@ -573,7 +575,7 @@ describe('NFT', () => {
         '0x123',
         toBeHex(await user2.getAddress()),
         toBeHex(await user2.getAddress()),
-        '0x' + sha256(toBeHex(await user2.getAddress())).toString()
+        '0x' + sha256Hex(toBeHex(await user2.getAddress()))
       )
       assert(false)
     } catch (e) {
@@ -642,7 +644,7 @@ describe('NFT', () => {
       metaDataDecryptorAddress: '0x123',
       flags: toBeHex(await user1.getAddress()),
       data: toBeHex(await user1.getAddress()),
-      metaDataHash: '0x' + sha256(data).toString(),
+      metaDataHash: '0x' + sha256Hex(data),
       tokenId: 1,
       tokenURI: 'https://anothernewurl.com/nft/',
       metadataProofs: []
