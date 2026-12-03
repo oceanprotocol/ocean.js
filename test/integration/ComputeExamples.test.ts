@@ -106,7 +106,7 @@
 /// Install dependencies running the following command in your terminal:
 
 /// ```bash
-/// npm install @oceanprotocol/lib crypto-js ethers
+/// npm install @oceanprotocol/lib ethers
 /// ```
 
 /// ## 4. Import dependencies and add variables, constants and helper methods
@@ -153,11 +153,11 @@ import {
 /// <!--
 import { isP2pUri } from '../../src/index.js'
 /// -->
-import crypto from 'crypto-js'
+import { createHash } from 'node:crypto'
 import { DDO } from '@oceanprotocol/ddo-js'
 import { EscrowContract } from '../../src/contracts/Escrow.js'
 import BigNumber from 'bignumber.js'
-const { SHA256 } = crypto
+const SHA256 = (input: string) => createHash('sha256').update(input).digest('hex')
 /// ```
 
 /// ### 4.2. Constants and variables

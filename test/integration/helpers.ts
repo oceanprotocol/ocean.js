@@ -1,4 +1,4 @@
-import crypto from 'crypto-js'
+import { createHash } from 'node:crypto'
 import { getAddress, Signer, toBeHex } from 'ethers'
 import {
   DatatokenCreateParams,
@@ -83,7 +83,11 @@ export async function createAssetHelper(
   ddo.services[0].serviceEndpoint = providerUrl
 
   ddo.nftAddress = nftAddress
-  ddo.id = 'did:op:' + crypto.SHA256(getAddress(nftAddress) + chain.toString(10))
+  ddo.id =
+    'did:op:' +
+    createHash('sha256')
+      .update(getAddress(nftAddress) + chain.toString(10))
+      .digest('hex')
 
   const encryptedResponse = await ProviderInstance.encrypt(
     ddo,
