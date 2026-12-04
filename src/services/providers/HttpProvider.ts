@@ -57,7 +57,9 @@ import { signRequest } from '../../utils/SignatureUtils.js'
 import { prepareAuthTokenRequest, normalizeAuthTokenArgs } from '../../utils/AuthToken.js'
 import {
   generateClientChallenge,
-  resolveVerifiedIssuer
+  resolveVerifiedIssuer,
+  extractHttpTargetPeerId,
+  assertIssuerMatchesTarget
 } from '../../utils/NodeIdentity.js'
 import { responseBodyToAsyncIterable } from '../../utils/bytes.js'
 import { assertServiceResultTarget } from './serviceResult.js'
@@ -76,8 +78,10 @@ export class HttpProvider {
   }
 
   // Strips any trailing slash(es) from nodeUri so a route can just be appended to it.
+  // Also strips a query string / fragment (e.g. the OJ-03 `?nodeId=` target pin, #2225) so
+  // the pin never leaks into request paths — it is read off the raw nodeUri, not the URL.
   private baseUrl(nodeUri: string): string {
-    return nodeUri.replace(/\/+$/, '')
+    return nodeUri.split(/[?#]/)[0].replace(/\/+$/, '')
   }
 
   // `getNodeStatus` swallows a fetch AbortError into a null id, so when the signal has
@@ -118,6 +122,15 @@ export class HttpProvider {
       this.throwIfAborted(signal)
       throw new Error('Could not resolve node peerId for signature.')
     }
+    // OJ-03 (#2225): the status id here is UNVERIFIED (no challenge runs on this path) — but
+    // when the caller pinned the target node with ?nodeId=, refuse to sign for any other peerId,
+    // so a relaying endpoint cannot get us to bind a command to a node we never targeted.
+    assertIssuerMatchesTarget(
+      issuerPeerId,
+      extractHttpTargetPeerId(nodeUri),
+      undefined,
+      'the command'
+    )
     const signature = await getSignature(signerOrAuthToken, nonce, command, issuerPeerId)
     if (!signature) throw new Error(`Could not sign ${command} request.`)
     return { consumerAddress, nonce, signature }
@@ -1256,6 +1269,16 @@ export class HttpProvider {
     this.throwIfAborted(abortSignal)
     const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge, opts)
 
+    // OJ-03 forwarding protection (#2225): when the caller pinned the target node — via
+    // AuthTokenOptions.expectedPeerId or ?nodeId= on the node URI — the verified issuer must be
+    // that node. Otherwise a malicious endpoint could have relayed our challenge to a different
+    // (honest) node and had us mint a token bound to a peerId we never meant to trust.
+    assertIssuerMatchesTarget(
+      issuerPeerId,
+      opts?.expectedPeerId ?? extractHttpTargetPeerId(nodeUri),
+      opts
+    )
+
     const prepared = prepareAuthTokenRequest({
       consumerAddress,
       nonce,
@@ -1299,21 +1322,34 @@ export class HttpProvider {
     consumer: Signer,
     token: string,
     nodeUri: string,
+    options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<{ success: boolean }> {
+    // Backward compat: old call sites pass `(consumer, token, nodeUri, signal)`.
+    const { opts, abortSignal } = normalizeAuthTokenArgs(options, signal)
     const consumerAddress = await consumer.getAddress()
     const url = this.baseUrl(nodeUri) + '/api/services/auth/token/invalidate'
-    const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
+    const nonce = (
+      (await this.getNonce(nodeUri, consumerAddress, abortSignal)) + 1
+    ).toString()
 
     // The node binds EVERY signed command's message to its own peerId (OJ-03), not just
     // createAuthToken. Resolve + verify the issuer peerId and include it in the signed message,
     // or the node reconstructs `address+nonce+command+peerId` and rejects our empty-peerId signature.
     const clientChallenge = generateClientChallenge()
-    const status = await this.getNodeStatus(nodeUri, signal, clientChallenge)
+    const status = await this.getNodeStatus(nodeUri, abortSignal, clientChallenge)
     // getNodeStatus swallows a fetch AbortError into a null status; surface the real abort
     // reason before resolveVerifiedIssuer masks it as a generic verification failure.
-    this.throwIfAborted(signal)
-    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge)
+    this.throwIfAborted(abortSignal)
+    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge, opts)
+
+    // OJ-03 forwarding protection (#2225): same pin check as generateAuthToken — a relaying
+    // endpoint must not get us to invalidate (or otherwise sign) for a node we never targeted.
+    assertIssuerMatchesTarget(
+      issuerPeerId,
+      opts?.expectedPeerId ?? extractHttpTargetPeerId(nodeUri),
+      opts
+    )
 
     const signature = await getSignature(
       consumer,
@@ -1332,7 +1368,7 @@ export class HttpProvider {
           nonce
         }),
         headers: { 'Content-Type': 'application/json' },
-        signal
+        signal: abortSignal
       })
 
       if (!response?.ok) {
