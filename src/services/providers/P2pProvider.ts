@@ -85,7 +85,8 @@ import { signRequest } from '../../utils/SignatureUtils.js'
 import { prepareAuthTokenRequest, normalizeAuthTokenArgs } from '../../utils/AuthToken.js'
 import {
   generateClientChallenge,
-  resolveVerifiedIssuer
+  resolveVerifiedIssuer,
+  assertIssuerMatchesTarget
 } from '../../utils/NodeIdentity.js'
 import { type DDO, type ValidateMetadata } from '@oceanprotocol/ddo-js'
 import {
@@ -3490,23 +3491,13 @@ export class P2pProvider {
     // OJ-03 on P2P: the challenge proves whoever answered controls `issuerPeerId`, but confirm that
     // is the peer we TARGETED — otherwise a peer could relay our challenge to a different node and
     // return that node's signature, making us sign a token for a peerId we did not mean to trust.
-    // Compare parsed peerIds so base58/CIDv1 encodings still match.
-    const targetPeerId = this.extractTargetPeerId(nodeUri)
-    // Only an explicit `true` bypasses the target match — mirrors resolveVerifiedIssuer, so a stray
-    // truthy value (e.g. a non-empty string) can never silently disable the relay-protection check.
-    if (targetPeerId && opts?.allowUnverifiedIssuer !== true) {
-      let sameTarget: boolean
-      try {
-        sameTarget = peerIdFromString(targetPeerId).equals(peerIdFromString(issuerPeerId))
-      } catch {
-        sameTarget = targetPeerId === issuerPeerId
-      }
-      if (!sameTarget) {
-        throw new Error(
-          'OJ-03: the verified issuer peerId does not match the targeted node; refusing to sign a token.'
-        )
-      }
-    }
+    // Compare parsed peerIds so base58/CIDv1 encodings still match. The target comes from an
+    // explicit AuthTokenOptions.expectedPeerId pin, else from the peerId carried by the node URI.
+    assertIssuerMatchesTarget(
+      issuerPeerId,
+      opts?.expectedPeerId ?? this.extractTargetPeerId(nodeUri),
+      opts
+    )
 
     const prepared = prepareAuthTokenRequest({
       consumerAddress: address,
@@ -3629,16 +3620,28 @@ export class P2pProvider {
     consumer: Signer,
     token: string,
     nodeUri: OceanNode,
+    options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<{ success: boolean }> {
+    // Backward compat: old call sites pass `(consumer, token, nodeUri, signal)`.
+    const { opts, abortSignal } = normalizeAuthTokenArgs(options, signal)
     const consumerAddress = await consumer.getAddress()
-    const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
+    const nonce = (
+      (await this.getNonce(nodeUri, consumerAddress, abortSignal)) + 1
+    ).toString()
     // The node binds EVERY signed command's message to its own peerId (OJ-03), not just
     // createAuthToken. Resolve + verify the issuer peerId and include it in the signed message,
     // or the node reconstructs `address+nonce+command+peerId` and rejects our empty-peerId signature.
     const clientChallenge = generateClientChallenge()
-    const status = await this.getNodeStatus(nodeUri, signal, clientChallenge)
-    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge)
+    const status = await this.getNodeStatus(nodeUri, abortSignal, clientChallenge)
+    const issuerPeerId = await resolveVerifiedIssuer(status, clientChallenge, opts)
+    // OJ-03 forwarding protection (#2225): same pin check as generateAuthToken — a relaying
+    // peer must not get us to invalidate (or otherwise sign) for a node we never targeted.
+    assertIssuerMatchesTarget(
+      issuerPeerId,
+      opts?.expectedPeerId ?? this.extractTargetPeerId(nodeUri),
+      opts
+    )
     const signature = await getSignature(
       consumer,
       nonce,
@@ -3650,7 +3653,7 @@ export class P2pProvider {
       PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN,
       { address: consumerAddress, signature, token, nonce },
       null,
-      signal
+      abortSignal
     )
   }
 
