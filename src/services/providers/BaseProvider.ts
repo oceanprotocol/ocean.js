@@ -175,7 +175,13 @@ export async function getSignature(
   if (isSignatureFunction(signerOrAuthToken)) {
     const address = knownAddress ?? requireSignatureFunctionAddress(signerOrAuthToken)
     const message = buildRequestMessage(address, nonce, command, issuerPeerId)
-    return signerOrAuthToken.signMessage(message)
+    const signature = await signerOrAuthToken.signMessage(message)
+    // Fail fast on a misbehaving callback rather than returning an empty signature the node
+    // rejects with an opaque error. signAuthTokenMessage enforces the same for auth-token signing.
+    if (!signature) {
+      throw new Error('SignatureFunction.signMessage returned an empty signature')
+    }
+    return signature
   }
   const message = buildRequestMessage(
     knownAddress ?? String(await signerOrAuthToken.getAddress()),
