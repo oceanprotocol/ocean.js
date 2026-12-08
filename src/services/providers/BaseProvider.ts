@@ -1,6 +1,6 @@
+import { isAddress } from 'ethers'
 import { peerIdFromString } from '@libp2p/peer-id'
 import { multiaddr } from '@multiformats/multiaddr'
-import { Signer } from 'ethers'
 import {
   StorageObject,
   FileInfo,
@@ -50,7 +50,9 @@ import {
   OceanNode,
   NodeP2P,
   CompleteSignature,
-  SignerOrAuthTokenOrSignature,
+  SignerOrAuthTokenOrSignatureOrSignatureFunction,
+  SignerOrSignatureFunction,
+  SignatureFunction,
   AuthTokenOptions,
   AuthTokenPolicy,
   EscrowEventRecord,
@@ -93,19 +95,45 @@ export {
   isRetryableP2pError
 } from './P2pProvider.js'
 
+/** The request message the node reconstructs and verifies: `address + nonce + command + peerId`.
+ *  Single source of truth so the Signer and SignatureFunction branches can never drift apart. */
+function buildRequestMessage(
+  address: string,
+  nonce: string,
+  command: string,
+  issuerPeerId: string
+): string {
+  return String(address) + String(nonce) + String(command) + String(issuerPeerId)
+}
+
+/** A SignatureFunction carries its own `address` (unlike a Signer, where it derives from the key).
+ *  Reject a malformed one with a clear client-side error rather than letting the node reject an
+ *  ill-formed request later. The node remains the sole authority on whether the SIGNATURE is valid
+ *  for this address — this only checks the address is well-formed. */
+function requireSignatureFunctionAddress(fn: SignatureFunction): string {
+  if (!isAddress(fn.address)) {
+    throw new Error(`SignatureFunction.address is not a valid address: "${fn.address}"`)
+  }
+  return fn.address
+}
+
 export async function getConsumerAddress(
-  signerOrAuthToken: SignerOrAuthTokenOrSignature
+  signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction
 ): Promise<string> {
   if (isAgentSignature(signerOrAuthToken)) return signerOrAuthToken.consumerAddress
+  if (isSignatureFunction(signerOrAuthToken)) {
+    return requireSignatureFunctionAddress(signerOrAuthToken)
+  }
   if (typeof signerOrAuthToken === 'string') return decodeJwt(signerOrAuthToken).address
 
   return signerOrAuthToken.getAddress()
 }
 
 /** Mutating admin commands are signature-only on the node: an auth token can never authorize one.
- *  (The read-only FETCH_CONFIG / GET_LOGS accept a scoped token and must NOT call this.) */
+ *  (The read-only FETCH_CONFIG / GET_LOGS accept a scoped token and must NOT call this.)
+ *  A Signer or a SignatureFunction (incl. a smart account) are both valid admin credentials. */
 export function assertAdminSigner(
-  signerOrAuthToken: SignerOrAuthTokenOrSignature,
+  signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
   command: string
 ): void {
   if (typeof signerOrAuthToken === 'string') {
@@ -115,11 +143,28 @@ export function assertAdminSigner(
   }
 }
 
+/**
+ * Signs the standard `address + nonce + command + issuerPeerId` request message.
+ *
+ * - `string` (JWT): returns `null` — the token authenticates via the Authorization header.
+ * - `CompleteSignature`: the precomputed signature, passed through unchanged.
+ * - `SignatureFunction`: the caller's callback signs the RAW message (it owns its own hashing,
+ *   so an ERC-1271 smart account signs raw while an EOA callback keccak-pre-hashes).
+ * - `Signer`: signed via {@link signRequest} (keccak256 pre-hash, then personal_sign).
+ *
+ * `knownAddress`, when passed, is the consumer address the caller already resolved for this request
+ * (via {@link getConsumerAddress}) and is used to build the signed message instead of re-reading it
+ * here. Callers that fetch a nonce between resolving the address and signing MUST pass it, so a
+ * caller mutating `SignatureFunction.address` mid-flight cannot make the signed address diverge from
+ * the address submitted in the body. For an unchanged credential it equals the re-derived value, so
+ * the signed bytes are identical to before.
+ */
 export async function getSignature(
-  signerOrAuthToken: SignerOrAuthTokenOrSignature,
+  signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
   nonce: string,
   command: string,
-  issuerPeerId: string = ''
+  issuerPeerId: string = '',
+  knownAddress?: string
 ): Promise<string | null> {
   if (typeof signerOrAuthToken === 'string') {
     return null
@@ -127,16 +172,22 @@ export async function getSignature(
   if (isAgentSignature(signerOrAuthToken)) {
     return signerOrAuthToken.signature
   }
-  const message =
-    String(await signerOrAuthToken.getAddress()) +
-    String(nonce) +
-    String(command) +
-    String(issuerPeerId)
+  if (isSignatureFunction(signerOrAuthToken)) {
+    const address = knownAddress ?? requireSignatureFunctionAddress(signerOrAuthToken)
+    const message = buildRequestMessage(address, nonce, command, issuerPeerId)
+    return signerOrAuthToken.signMessage(message)
+  }
+  const message = buildRequestMessage(
+    knownAddress ?? String(await signerOrAuthToken.getAddress()),
+    nonce,
+    command,
+    issuerPeerId
+  )
   return signRequest(signerOrAuthToken, message)
 }
 
 export function getAuthorization(
-  signerOrAuthToken: SignerOrAuthTokenOrSignature
+  signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction
 ): string | undefined {
   return typeof signerOrAuthToken === 'string' ? signerOrAuthToken : undefined
 }
@@ -149,6 +200,48 @@ export function isAgentSignature(v: unknown): v is CompleteSignature {
     typeof (v as any).nonce === 'string' &&
     typeof (v as any).signature === 'string'
   )
+}
+
+/**
+ * Type guard for {@link SignatureFunction}. Ordered BEFORE any `Signer` branch by callers.
+ *
+ * An ethers v6 `Signer` (Wallet / JsonRpcSigner) ALSO has a string `address` and a `signMessage`
+ * method, so those two fields alone can't tell the shapes apart. The distinguishing feature is
+ * `getAddress()`: every ethers signer exposes it, a plain `{ address, signMessage }` object does
+ * not. Requiring its ABSENCE keeps a real signer out of this branch (and routed to the Signer
+ * path that keccak-pre-hashes).
+ */
+export function isSignatureFunction(v: unknown): v is SignatureFunction {
+  return (
+    !!v &&
+    typeof v === 'object' &&
+    typeof (v as any).address === 'string' &&
+    typeof (v as any).signMessage === 'function' &&
+    typeof (v as any).getAddress !== 'function'
+  )
+}
+
+/**
+ * Produces the signature for an auth-token message (createAuthToken / invalidateAuthToken),
+ * where the credential is narrowed to a Signer or a {@link SignatureFunction}. Mirrors the
+ * hashing contract of {@link getSignature}: a SignatureFunction signs the raw message, a Signer
+ * goes through {@link signRequest}.
+ */
+export async function signAuthTokenMessage(
+  consumer: SignerOrSignatureFunction,
+  message: string
+): Promise<string> {
+  if (isSignatureFunction(consumer)) {
+    requireSignatureFunctionAddress(consumer)
+    const signature = await consumer.signMessage(message)
+    // Fail fast on a misbehaving callback rather than POSTing an empty signature the node rejects
+    // with an opaque error. getSignedCommandParams enforces the same for command signing.
+    if (!signature) {
+      throw new Error('SignatureFunction.signMessage returned an empty signature')
+    }
+    return signature
+  }
+  return signRequest(consumer, message)
 }
 
 function isPeerIdOrMultiAddr(param: string) {
@@ -275,7 +368,7 @@ export class BaseProvider {
     data: any,
     chainId: number,
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     policyServer?: any,
     signal?: AbortSignal
   ): Promise<string> {
@@ -503,7 +596,7 @@ export class BaseProvider {
     fileIndex: number,
     transferTxId: string,
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     policyServer?: any,
     userCustomParameters?: UserCustomParameters,
     signal?: AbortSignal
@@ -523,7 +616,7 @@ export class BaseProvider {
 
   public async computeStart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     computeEnv: string,
     datasets: ComputeAsset[],
     algorithm: ComputeAlgorithm,
@@ -568,7 +661,7 @@ export class BaseProvider {
 
   public async freeComputeStart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     computeEnv: string,
     datasets: ComputeAsset[],
     algorithm: ComputeAlgorithm,
@@ -738,7 +831,7 @@ export class BaseProvider {
 
   public async computeStreamableLogs(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     signal?: AbortSignal
   ): Promise<any> {
@@ -753,7 +846,7 @@ export class BaseProvider {
   public async computeStop(
     jobId: string,
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     agreementId?: string,
     signal?: AbortSignal
   ): Promise<ComputeJob | ComputeJob[]> {
@@ -781,7 +874,7 @@ export class BaseProvider {
    */
   public async computeStatus(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId?: string,
     agreementId?: string,
     signal?: AbortSignal,
@@ -811,7 +904,7 @@ export class BaseProvider {
    */
   public async getComputeResultUrl(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     index: number,
     signal?: AbortSignal
@@ -835,7 +928,7 @@ export class BaseProvider {
    */
   public async getComputeResult(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     index: number,
     offset: number = 0,
@@ -865,7 +958,7 @@ export class BaseProvider {
    * can no longer mint a v2 token — it throws.
    */
   public async generateAuthToken(
-    consumer: Signer,
+    consumer: SignerOrSignatureFunction,
     nodeUri: OceanNode,
     options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
@@ -909,12 +1002,21 @@ export class BaseProvider {
   }
 
   public async invalidateAuthToken(
-    consumer: Signer,
+    consumer: SignerOrSignatureFunction,
     token: string,
     nodeUri: OceanNode,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    // Required for a smart-account (ERC-1271) signer: the node pins this chain's RPC to verify the
+    // signature. Ignored for EOA signers. Not part of the signed message.
+    chainId?: number
   ): Promise<{ success: boolean }> {
-    return this.getImpl(nodeUri).invalidateAuthToken(consumer, token, nodeUri, signal)
+    return this.getImpl(nodeUri).invalidateAuthToken(
+      consumer,
+      token,
+      nodeUri,
+      signal,
+      chainId
+    )
   }
 
   public async resolveDdo(
@@ -929,7 +1031,7 @@ export class BaseProvider {
   public async validateDdo(
     nodeUri: OceanNode,
     ddo: DDO,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<ValidateMetadata> {
     return this.getImpl(nodeUri).validateDdo(nodeUri, ddo, signerOrAuthToken, signal)
@@ -981,7 +1083,7 @@ export class BaseProvider {
 
   public async initializePSVerification(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     request: PolicyServerInitializeCommand,
     signal?: AbortSignal
   ): Promise<any> {
@@ -995,7 +1097,7 @@ export class BaseProvider {
 
   public async downloadNodeLogs(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     startTime: string,
     endTime: string,
     maxLogs?: number,
@@ -1023,14 +1125,14 @@ export class BaseProvider {
    * `code: 'MAINTENANCE_MODE'` (detect with `isMaintenanceError`); running jobs continue.
    * Works over HTTP (`POST /api/admin/maintenance`) and P2P.
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer / auth token.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer / auth token.
    * @param {boolean} enabled - true to start draining, false to resume.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<{ maintenance: boolean }>} The node's resulting maintenance state.
    */
   public async setMaintenance(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     enabled: boolean,
     signal?: AbortSignal
   ): Promise<{ maintenance: boolean }> {
@@ -1048,13 +1150,13 @@ export class BaseProvider {
    * supervisor restarts it. Over P2P, a transport error after the command was sent can mean the
    * node has already stopped.
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<void>}
    */
   public async stopNode(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<void> {
     return this.getImpl(nodeUri).stopNode(nodeUri, signerOrAuthToken, signal)
@@ -1062,14 +1164,14 @@ export class BaseProvider {
   /**
    * Stops a compute job of any owner (admin override of `computeStop`). Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {string} jobId - Composite `<clusterHash>-<jobId>`; the node answers 400 without a `-`.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<any>} The node's reply.
    */
   public async adminStopJob(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     signal?: AbortSignal
   ): Promise<any> {
@@ -1078,7 +1180,7 @@ export class BaseProvider {
   /**
    * Reindexes a single transaction. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {number} chainId - A chain the node supports and indexes.
    * @param {string} txId - Transaction hash (`0x` + 64 hex chars; validated by the node).
    * @param {AbortSignal} [signal] - An optional abort signal.
@@ -1086,7 +1188,7 @@ export class BaseProvider {
    */
   public async reindexTx(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     chainId: number,
     txId: string,
     signal?: AbortSignal
@@ -1103,7 +1205,7 @@ export class BaseProvider {
    * Reindexes a chain. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
    * Without `block` the node reindexes from the deployment block, which stalls indexing for a while.
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {number} chainId - A chain the node supports and indexes.
    * @param {number} [block] - Block to start from; omit for the deployment block (0 is sent as 0).
    * @param {AbortSignal} [signal] - An optional abort signal.
@@ -1111,7 +1213,7 @@ export class BaseProvider {
    */
   public async reindexChain(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     chainId: number,
     block?: number,
     signal?: AbortSignal
@@ -1127,7 +1229,7 @@ export class BaseProvider {
   /**
    * Starts or stops the node's indexing thread. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {IndexingThreadAction} action - `START_THREAD` or `STOP_THREAD`.
    * @param {number} [chainId] - Chain to act on; omit to act on every chain.
    * @param {AbortSignal} [signal] - An optional abort signal.
@@ -1135,7 +1237,7 @@ export class BaseProvider {
    */
   public async handleIndexingThread(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     action: IndexingThreadAction,
     chainId?: number,
     signal?: AbortSignal
@@ -1152,14 +1254,14 @@ export class BaseProvider {
    * Transfers collected node fees to a destination address. Admin only: the signer must be in the node's ALLOWED_ADMINS / admin access list; auth tokens are not accepted (signature-only).
    * Omitting `tokenAmount` sweeps the node's whole balance of the token; `0` transfers zero.
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {CollectFeesParams} params - chainId, tokenAddress, destinationAddress, optional tokenAmount.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<CollectFeesResult>} The transaction hash and a message.
    */
   public async collectFees(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     params: CollectFeesParams,
     signal?: AbortSignal
   ): Promise<CollectFeesResult> {
@@ -1168,14 +1270,14 @@ export class BaseProvider {
   /**
    * Fetches one node log entry by id. Admin only: accepts a signer or a scoped auth token (the token's `scope` must include this command, and its address must be an allowed admin).
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer or scoped auth token.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer or scoped auth token.
    * @param {string} logId - The log entry id.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<NodeLogEntry>} The log entry.
    */
   public async getNodeLog(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     logId: string,
     signal?: AbortSignal
   ): Promise<NodeLogEntry> {
@@ -1184,13 +1286,13 @@ export class BaseProvider {
   /**
    * Fetches the node's configuration (secrets are masked by the node). Admin only: accepts a signer or a scoped auth token (the token's `scope` must include this command, and its address must be an allowed admin).
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer or scoped auth token.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer or scoped auth token.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<Record<string, any>>} The node configuration.
    */
   public async getNodeConfig(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<Record<string, any>> {
     return this.getImpl(nodeUri).getNodeConfig(nodeUri, signerOrAuthToken, signal)
@@ -1200,14 +1302,14 @@ export class BaseProvider {
    * The node shallow-merges the top-level keys over its config file, validates, writes the file,
    * reloads and re-adds C2D engines. A `keys` block replaces the node's keys wholesale.
    * @param {OceanNode} nodeUri - The node URI / peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer (a string auth token is rejected).
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer (a string auth token is rejected).
    * @param {Record<string, any>} config - Top-level config keys to set.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<Record<string, any>>} The node's reply.
    */
   public async setNodeConfig(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     config: Record<string, any>,
     signal?: AbortSignal
   ): Promise<Record<string, any>> {
@@ -1404,7 +1506,7 @@ export class BaseProvider {
 
   public async createPersistentStorageBucket(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     payload: PersistentStorageCreateBucketRequest,
     signal?: AbortSignal
   ): Promise<{
@@ -1423,7 +1525,7 @@ export class BaseProvider {
 
   public async updatePersistentStorageBucket(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     label: string | null,
     signal?: AbortSignal
@@ -1439,7 +1541,7 @@ export class BaseProvider {
 
   public async getPersistentStorageBuckets(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     owner: string,
     signal?: AbortSignal
   ): Promise<PersistentStorageBucket[]> {
@@ -1453,7 +1555,7 @@ export class BaseProvider {
 
   public async listPersistentStorageFiles(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     signal?: AbortSignal
   ): Promise<PersistentStorageFileEntry[]> {
@@ -1467,7 +1569,7 @@ export class BaseProvider {
 
   public async getPersistentStorageFileObject(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     signal?: AbortSignal
@@ -1483,7 +1585,7 @@ export class BaseProvider {
 
   public async uploadPersistentStorageFile(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     content: P2PRequestBodyStream,
@@ -1501,7 +1603,7 @@ export class BaseProvider {
 
   public async deletePersistentStorageFile(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     signal?: AbortSignal
@@ -1519,7 +1621,7 @@ export class BaseProvider {
    * Downloads a file stored in a persistent-storage bucket, dispatching to the HTTP
    * or P2P transport based on `nodeUri`.
    * @param {OceanNode} nodeUri The provider target (HTTP URL, or peerId / multiaddr for P2P).
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
    * @param {string} bucketId The bucket holding the file.
    * @param {string} fileName The name of the file to download.
    * @param {number} [offset=0] Byte offset to resume the download from. Must be a non-negative safe integer. Over HTTP this becomes a `Range` request (server must answer 206 starting at `offset`); over P2P it is sent in the request payload.
@@ -1528,7 +1630,7 @@ export class BaseProvider {
    */
   public async downloadPersistentStorageFile(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     offset: number = 0,
@@ -1556,7 +1658,7 @@ export class BaseProvider {
 
   public async serviceStart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     params: ServiceStartParams,
     signal?: AbortSignal
   ): Promise<ServiceJob[]> {
@@ -1575,7 +1677,7 @@ export class BaseProvider {
 
   public async serviceStop(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     signal?: AbortSignal
   ): Promise<ServiceJob[]> {
@@ -1589,7 +1691,7 @@ export class BaseProvider {
 
   public async serviceExtend(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     additionalDuration: number,
     payment: ServicePayment,
@@ -1609,7 +1711,7 @@ export class BaseProvider {
 
   public async serviceRestart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     params?: ServiceRestartParams,
     signal?: AbortSignal
@@ -1641,7 +1743,7 @@ export class BaseProvider {
    */
   public async getServiceStatus(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId?: string,
     signal?: AbortSignal,
     includeMetrics?: boolean
@@ -1657,7 +1759,7 @@ export class BaseProvider {
 
   public async getServices(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     filters?: ServiceListFilters,
     signal?: AbortSignal
   ): Promise<ServiceJobListed[]> {
@@ -1666,7 +1768,7 @@ export class BaseProvider {
 
   public async serviceGetStreamableLogs(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     since?: string,
     signal?: AbortSignal
@@ -1692,7 +1794,7 @@ export class BaseProvider {
    *   service is Running (or Error before teardown). Not resumable; files being written at that
    *   moment may come out partial.
    * @param {OceanNode} nodeUri The provider target (HTTP URL, or peerId / multiaddr for P2P).
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
    * @param {string} serviceId The service.
    * @param {number | 'live'} index An archive index, or `'live'`.
    * @param {number} [offset=0] Byte offset to resume an archive download from.
@@ -1701,7 +1803,7 @@ export class BaseProvider {
    */
   public async serviceGetResult(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     index: number | 'live',
     offset: number = 0,
