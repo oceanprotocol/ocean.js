@@ -361,6 +361,8 @@ export const PROTOCOL_COMMANDS = {
   SERVICE_EXTEND: 'serviceExtend',
   SERVICE_GET_STREAMABLE_LOGS: 'serviceGetStreamableLogs',
   GET_ESCROW_EVENTS: 'getEscrowEvents',
+  GET_SUBSIDY_EVENTS: 'getSubsidyEvents',
+  GET_SUBSIDY_PROVIDERS: 'getSubsidyProviders',
   SERVICE_GET_RESULT: 'serviceGetResult'
 }
 

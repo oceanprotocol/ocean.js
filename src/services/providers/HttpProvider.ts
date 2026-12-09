@@ -49,7 +49,11 @@ import {
   EscrowEventsFilter,
   SearchQuery,
   QueryItem,
-  QueryResult
+  QueryResult,
+  SubsidyEventRecord,
+  SubsidyEventsFilter,
+  SubsidyProviderRecord,
+  SubsidyProvidersFilter
 } from '../../@types/index.js'
 import { PROTOCOL_COMMANDS, AuthTokenOptions } from '../../@types/Provider.js'
 import { type DDO, type ValidateMetadata } from '@oceanprotocol/ddo-js'
@@ -297,6 +301,88 @@ export class HttpProvider {
       LoggerInstance.error('getEscrowEvents failed:', e)
       return []
     }
+  }
+
+  /**
+   * Queries indexed subsidy-provider events via REST (node 6.1.0+). `gt`/`lt` range bounds are
+   * dropped with a warning: REST reads only `min`/`max`. Throws on failure, with `httpStatus`.
+   * @param {string} nodeUri - node HTTP endpoint
+   * @param {SubsidyEventsFilter} [filter] - optional equality / range filters and pagination
+   * @param {AbortSignal} [signal] - optional abort signal to cancel the request
+   * @return {Promise<SubsidyEventRecord[]>} the matching event rows; throws on failure
+   */
+  public async getSubsidyEvents(
+    nodeUri: string,
+    filter: SubsidyEventsFilter = {},
+    signal?: AbortSignal
+  ): Promise<SubsidyEventRecord[]> {
+    return this.getSubsidyRows(
+      'getSubsidyEvents',
+      nodeUri,
+      '/api/query/subsidy/events',
+      filter,
+      signal
+    )
+  }
+
+  /**
+   * Queries the indexed subsidy-provider registry via REST (node 6.1.0+).
+   * Throws on failure, with `httpStatus`.
+   * @param {string} nodeUri - node HTTP endpoint
+   * @param {SubsidyProvidersFilter} [filter] - optional equality filters and pagination
+   * @param {AbortSignal} [signal] - optional abort signal to cancel the request
+   * @return {Promise<SubsidyProviderRecord[]>} the matching provider rows; throws on failure
+   */
+  public async getSubsidyProviders(
+    nodeUri: string,
+    filter: SubsidyProvidersFilter = {},
+    signal?: AbortSignal
+  ): Promise<SubsidyProviderRecord[]> {
+    return this.getSubsidyRows(
+      'getSubsidyProviders',
+      nodeUri,
+      '/api/query/subsidy/providers',
+      filter,
+      signal
+    )
+  }
+
+  private async getSubsidyRows(
+    name: string,
+    nodeUri: string,
+    route: string,
+    filter: SubsidyEventsFilter | SubsidyProvidersFilter,
+    signal?: AbortSignal
+  ): Promise<any[]> {
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(filter)) {
+      if (value === undefined || value === null || key === 'ranges') continue
+      params.set(key, String(value))
+    }
+    let droppedExclusiveBound = false
+    const ranges = (filter as SubsidyEventsFilter).ranges ?? {}
+    for (const [field, range] of Object.entries(ranges)) {
+      if (range.min !== undefined) params.set(`${field}Min`, String(range.min))
+      if (range.max !== undefined) params.set(`${field}Max`, String(range.max))
+      if (range.gt !== undefined || range.lt !== undefined) droppedExclusiveBound = true
+    }
+    if (droppedExclusiveBound) {
+      LoggerInstance.warn(
+        `${name}: gt/lt range bounds are not supported over HTTP (REST reads only min/max) and were ignored. Use the P2P transport for exclusive bounds.`
+      )
+    }
+    let url = this.baseUrl(nodeUri) + route
+    const query = params.toString()
+    if (query) url += `?${query}`
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      signal
+    })
+    if (!response?.ok) throw await this.toProviderError(response)
+    const data = await response.json()
+    if (!Array.isArray(data)) throw new Error(`${name}: the node reply is not an array`)
+    return data
   }
 
   /**
