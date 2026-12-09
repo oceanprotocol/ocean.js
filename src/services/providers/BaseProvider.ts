@@ -56,7 +56,11 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
-  QueryResult
+  QueryResult,
+  SubsidyEventRecord,
+  SubsidyEventsFilter,
+  SubsidyProviderRecord,
+  SubsidyProvidersFilter
 } from '../../@types/index.js'
 import {
   DDOManager,
@@ -1287,6 +1291,38 @@ export class BaseProvider {
       offset += pageSize
     }
     return out
+  }
+
+  /**
+   * Queries indexed subsidy-provider events from a node (6.1.0+), over HTTP or P2P. Throws on
+   * failure; a node error keeps its status as `httpStatus` (501 = older node without the command).
+   * @param {OceanNode} nodeUri - node HTTP endpoint, peerId or multiaddr
+   * @param {SubsidyEventsFilter} [filter] - optional equality / range filters and pagination
+   * @param {AbortSignal} [signal] - optional abort signal to cancel the request
+   * @return {Promise<SubsidyEventRecord[]>} the matching event rows; throws on failure
+   */
+  public async getSubsidyEvents(
+    nodeUri: OceanNode,
+    filter: SubsidyEventsFilter = {},
+    signal?: AbortSignal
+  ): Promise<SubsidyEventRecord[]> {
+    return this.getImpl(nodeUri).getSubsidyEvents(nodeUri, filter, signal)
+  }
+
+  /**
+   * Queries the indexed subsidy-provider registry from a node (6.1.0+), over HTTP or P2P.
+   * Throws on failure; a node error keeps its status as `httpStatus`.
+   * @param {OceanNode} nodeUri - node HTTP endpoint, peerId or multiaddr
+   * @param {SubsidyProvidersFilter} [filter] - optional equality filters and pagination
+   * @param {AbortSignal} [signal] - optional abort signal to cancel the request
+   * @return {Promise<SubsidyProviderRecord[]>} the matching provider rows; throws on failure
+   */
+  public async getSubsidyProviders(
+    nodeUri: OceanNode,
+    filter: SubsidyProvidersFilter = {},
+    signal?: AbortSignal
+  ): Promise<SubsidyProviderRecord[]> {
+    return this.getImpl(nodeUri).getSubsidyProviders(nodeUri, filter, signal)
   }
 
   /**

@@ -234,6 +234,20 @@ Accepted network names: `mainnet` (1), `polygon` (137), `base` (8453), `optimism
   - **Breaking change (v10):** `generateAuthToken` now mints a **node-scoped, self-expiring** token by default and **requires an explicit `validUntil`** (epoch ms) — an old no-arg `generateAuthToken(signer, nodeUri)` call now throws. It also verifies the node's identity (OJ-03 challenge-response) before signing. Scope a token further with `{ audience, scope, validUntil }`; pass `{ audience: 'any', validUntil }` for an unrestricted (reusable, network-wide) token. Read the node's policy with `getNodeAuthTokenPolicy(nodeUri)` and enumerate scopable commands with `listScopableCommands()`. The OJ-03 challenge proves the node's **identity**, not channel **confidentiality**: it does not encrypt the minting response or later bearer-token requests, so use **HTTPS** (HTTP transport) or authenticated **Noise** (P2P) for both issuing and using tokens — otherwise a transparent relay can skim the issued token. This matters most for `audience: 'any'`, where the skimmed token is reusable at any node.
 - a **precomputed signature** object (`{ consumerAddress, nonce, signature }`): for agents or wallets that sign out of process. `generateSignedAuthToken` mints a token from such a signature (P2P only; on HTTP use `generateAuthToken(signer, nodeUri, { validUntil })`).
 
+**Subsidy queries (node 6.1.0+).** Read the subsidy-provider data a node has indexed, as public reads over HTTP (`GET /api/query/subsidy/{events,providers}`) or P2P (`getSubsidyEvents`, `getSubsidyProviders`). They throw on failure; a node error carries its status as `httpStatus` (501 = older node without the command). uint256 values are decimal strings:
+
+```ts
+import { ProviderInstance } from '@oceanprotocol/lib'
+const events = await ProviderInstance.getSubsidyEvents(nodeUri, {
+  chainId: 8453,
+  eventType: 'SubsidyGranted',
+  nodeAddress: '0x...',
+  ranges: { block: { gt: 1000 } }, // gt/lt are P2P only; HTTP reads min/max
+  size: 100
+})
+const providers = await ProviderInstance.getSubsidyProviders(nodeUri, { chainId: 8453, mode: 'prepaid' })
+```
+
 **Sapphire / confidential EVM.** On `oasis_sapphire` and `oasis_sapphire_testnet` the config sets `sdk: 'oasis'`. Contract calls are wrapped with the Sapphire ethers shim and datatokens use the confidential **Template 4** (`Datatoken4`). Use `useOasisSDK(network)` to check programmatically.
 
 ## Architecture
