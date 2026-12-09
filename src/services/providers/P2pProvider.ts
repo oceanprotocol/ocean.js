@@ -3579,9 +3579,16 @@ export class P2pProvider {
   public async query(
     nodeUri: OceanNode,
     request: SearchQuery,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authorization?: string
   ): Promise<QueryResult> {
-    return this.sendQuery(nodeUri, PROTOCOL_COMMANDS.QUERY, request, signal)
+    return this.sendQuery(
+      nodeUri,
+      PROTOCOL_COMMANDS.QUERY,
+      request,
+      signal,
+      authorization
+    )
   }
 
   // a query item of the node; ProviderInstance.queryAssets, queryTags, ... give it its types
@@ -3589,22 +3596,25 @@ export class P2pProvider {
     nodeUri: OceanNode,
     item: QueryItem,
     request: object,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authorization?: string
   ): Promise<QueryResult> {
-    return this.sendQuery(nodeUri, QUERY_ITEM_COMMANDS[item], request, signal)
+    const command = QUERY_ITEM_COMMANDS[item]
+    return this.sendQuery(nodeUri, command, request, signal, authorization)
   }
 
   private async sendQuery(
     nodeUri: OceanNode,
     command: string,
     request: object,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authorization?: string
   ): Promise<QueryResult> {
     const result = await this.sendP2pCommand(
       nodeUri,
       command,
       { query: request },
-      null,
+      authorization ?? null,
       signal
     )
     if (!Array.isArray(result?.results)) {

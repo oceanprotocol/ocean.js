@@ -79,6 +79,10 @@ describe('Query items', () => {
       )
       expect(seen[1][2]).to.deep.equal({ query: { filter: { payer: '0xP' } } })
 
+      // a token goes with the command, as the HTTP header does
+      await ProviderInstance.queryTags(PEER, {}, undefined, 'Bearer token')
+      expect(seen[seen.length - 1][3]).to.equal('Bearer token')
+
       p2p.sendP2pCommand = async () => ({ error: 'Unknown command' })
       const error = await ProviderInstance.queryTags(PEER).catch((e) => e)
       expect(error.message).to.contain('Unknown command')

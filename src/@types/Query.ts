@@ -61,14 +61,20 @@ export interface AssetsFilter extends AssetFilter {
   priceMax?: number
 }
 
+// The asset filters K, and no other asset filter: the others are `never`, so a variable of a
+// wider filter type (an AssetsFilter with priceMin, for example) is a compile error here.
+type OnlyAssetsFilters<K extends keyof AssetsFilter> = Pick<AssetsFilter, K> & {
+  [F in Exclude<keyof AssetsFilter, K>]?: never
+}
+
 // tags: the top tags of the market
-export type TagsFilter = Pick<AssetsFilter, 'chainIds' | 'owners' | 'types' | 'ordersMin'>
+export type TagsFilter = OnlyAssetsFilters<'chainIds' | 'owners' | 'types' | 'ordersMin'>
 
 // owners: the publishers with most sales
-export type OwnersFilter = Pick<AssetsFilter, 'chainIds' | 'types' | 'ordersMin'>
+export type OwnersFilter = OnlyAssetsFilters<'chainIds' | 'types' | 'ordersMin'>
 
 // stats: the totals of the market footer and of a profile
-export type StatsFilter = Pick<AssetsFilter, 'chainIds' | 'owners' | 'types'>
+export type StatsFilter = OnlyAssetsFilters<'chainIds' | 'owners' | 'types'>
 
 // orders: it names an account or an asset (consumer, payer, dids or datatokenAddresses)
 export interface OrdersFilter {
