@@ -71,8 +71,6 @@ import {
   EscrowEventsFilter,
   SearchQuery,
   QueryItem,
-  QueryItemRequests,
-  QueryItemResults,
   QueryResult
 } from '../../@types/index.js'
 import {
@@ -109,13 +107,13 @@ export const OCEAN_P2P_PROTOCOL = '/ocean/nodes/1.0.0'
 const OCEAN_DHT_PROTOCOL = '/ocean/nodes/1.0.0/kad/1.0.0'
 
 const QUERY_ITEM_COMMANDS: Record<QueryItem, string> = {
-  assets: PROTOCOL_COMMANDS.QUERY_ASSETS,
-  orders: PROTOCOL_COMMANDS.QUERY_ORDERS,
-  tags: PROTOCOL_COMMANDS.QUERY_TAGS,
-  owners: PROTOCOL_COMMANDS.QUERY_OWNERS,
-  stats: PROTOCOL_COMMANDS.QUERY_STATS,
-  escrowEvents: PROTOCOL_COMMANDS.QUERY_ESCROW_EVENTS,
-  accessLists: PROTOCOL_COMMANDS.QUERY_ACCESS_LISTS
+  [QueryItem.ASSETS]: PROTOCOL_COMMANDS.QUERY_ASSETS,
+  [QueryItem.ORDERS]: PROTOCOL_COMMANDS.QUERY_ORDERS,
+  [QueryItem.TAGS]: PROTOCOL_COMMANDS.QUERY_TAGS,
+  [QueryItem.OWNERS]: PROTOCOL_COMMANDS.QUERY_OWNERS,
+  [QueryItem.STATS]: PROTOCOL_COMMANDS.QUERY_STATS,
+  [QueryItem.ESCROW_EVENTS]: PROTOCOL_COMMANDS.QUERY_ESCROW_EVENTS,
+  [QueryItem.ACCESS_LISTS]: PROTOCOL_COMMANDS.QUERY_ACCESS_LISTS
 }
 /**
  * Total retries one P2P command may make, across every kind of failure. One budget
@@ -3586,12 +3584,13 @@ export class P2pProvider {
     return this.sendQuery(nodeUri, PROTOCOL_COMMANDS.QUERY, request, signal)
   }
 
-  public async queryItem<I extends QueryItem>(
+  // a query item of the node; ProviderInstance.queryAssets, queryTags, ... give it its types
+  public async sendQueryItem(
     nodeUri: OceanNode,
-    item: I,
-    request: QueryItemRequests[I],
+    item: QueryItem,
+    request: object,
     signal?: AbortSignal
-  ): Promise<QueryResult<QueryItemResults[I]>> {
+  ): Promise<QueryResult> {
     return this.sendQuery(nodeUri, QUERY_ITEM_COMMANDS[item], request, signal)
   }
 

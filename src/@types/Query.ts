@@ -1,5 +1,4 @@
-import type { Asset } from '@oceanprotocol/ddo-js'
-import type { EscrowEventRecord, EscrowEventsFilter } from './EscrowEvents.js'
+import type { EscrowEventsFilter } from './EscrowEvents.js'
 
 // Ocean Node DDO search filters (docs/database.md in ocean-node). Unset filters add no condition.
 export interface AssetFilter {
@@ -28,13 +27,14 @@ export interface AssetFilter {
   indexedOnly?: boolean
 }
 
-// The request of the deprecated `query` (POST /api/query); use `queryItem`.
+// The request of the deprecated `query` (POST /api/query); use queryAssets, queryOrders or
+// queryTags.
 // `page` starts at 1; page x size is 10000 at most
 export type SearchQuery =
   | {
       type?: 'assets'
       filter?: AssetFilter
-      sort?: QueryItemRequests['assets']['sort']
+      sort?: AssetsQuery['sort']
       page?: number
       size?: number
     }
@@ -91,32 +91,58 @@ export interface AccessListsFilter {
   contractAddresses?: string[]
 }
 
-// `page` starts at 1; page x size is 10000 at most. `size` of tags and owners is the number
-// of entries.
-export interface QueryItemRequests {
-  assets: {
-    filter?: AssetsFilter
-    sort?: {
-      by: 'created' | 'orders' | 'price' | 'tokenSymbol' | 'relevance'
-      order?: 'asc' | 'desc'
-    }
-    page?: number
-    size?: number
+// The request of each query item. `page` starts at 1, and page x size is 10000 at most.
+
+export interface AssetsQuery {
+  filter?: AssetsFilter
+  sort?: {
+    by: 'created' | 'orders' | 'price' | 'tokenSymbol' | 'relevance'
+    order?: 'asc' | 'desc'
   }
-  orders: { filter: OrdersFilter; page?: number; size?: number }
-  tags: { filter?: TagsFilter; by?: 'assets' | 'orders'; size?: number }
-  owners: { filter?: OwnersFilter; by?: 'assets' | 'orders'; size?: number }
-  stats: { filter?: StatsFilter }
-  escrowEvents: {
-    filter?: EscrowEventsItemFilter
-    sort?: { by: 'block'; order?: 'asc' | 'desc' }
-    page?: number
-    size?: number
-  }
-  accessLists: { filter?: AccessListsFilter; page?: number; size?: number }
+  page?: number
+  size?: number
 }
 
-export type QueryItem = keyof QueryItemRequests
+export interface OrdersQuery {
+  filter: OrdersFilter
+  page?: number
+  size?: number
+}
+
+// `by` ranks the tags by assets (the default) or by orders; `size` is the number of tags
+export interface TagsQuery {
+  filter?: TagsFilter
+  by?: 'assets' | 'orders'
+  size?: number
+}
+
+// `by` ranks the owners by orders (the default) or by assets; `size` is the number of owners
+export interface OwnersQuery {
+  filter?: OwnersFilter
+  by?: 'assets' | 'orders'
+  size?: number
+}
+
+export interface StatsQuery {
+  filter?: StatsFilter
+}
+
+// the newest block first when `sort` is not set
+export interface EscrowEventsQuery {
+  filter?: EscrowEventsItemFilter
+  sort?: { by: 'block'; order?: 'asc' | 'desc' }
+  page?: number
+  size?: number
+}
+
+export interface AccessListsQuery {
+  filter?: AccessListsFilter
+  page?: number
+  size?: number
+}
+
+// The results of the query items that ocean.js has no type for. An asset is a DDO (`Asset`),
+// an escrow event an `EscrowEventRecord`.
 
 export interface OrderRecord {
   orderId: string
@@ -128,6 +154,26 @@ export interface OrderRecord {
   nftAddress: string
   did: string
   startOrderId?: string
+}
+
+// `count`: the assets with the tag; `orders`: the sum of their orders
+export interface TagStats {
+  tag: string
+  count: number
+  orders: number
+}
+
+export interface OwnerStats {
+  owner: string
+  assets: number
+  orders: number
+}
+
+// the assets of one chain and the sum of their orders
+export interface ChainStats {
+  chainId: number
+  count: number
+  orders: number
 }
 
 // one access list contract with its users
@@ -142,12 +188,13 @@ export interface AccessListRecord {
   users: { wallet: string; tokenId: number; block: number; txId: string }[]
 }
 
-export interface QueryItemResults {
-  assets: Asset
-  orders: OrderRecord
-  tags: { tag: string; count: number; orders: number }
-  owners: { owner: string; assets: number; orders: number }
-  stats: { chainId: number; count: number; orders: number }
-  escrowEvents: EscrowEventRecord
-  accessLists: AccessListRecord
+// the query items of the node; the value is the {item} of POST /api/query/{item}
+export enum QueryItem {
+  ASSETS = 'assets',
+  ORDERS = 'orders',
+  TAGS = 'tags',
+  OWNERS = 'owners',
+  STATS = 'stats',
+  ESCROW_EVENTS = 'escrowEvents',
+  ACCESS_LISTS = 'accessLists'
 }

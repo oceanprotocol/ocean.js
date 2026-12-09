@@ -49,8 +49,6 @@ import {
   EscrowEventsFilter,
   SearchQuery,
   QueryItem,
-  QueryItemRequests,
-  QueryItemResults,
   QueryResult
 } from '../../@types/index.js'
 import { PROTOCOL_COMMANDS, AuthTokenOptions } from '../../@types/Provider.js'
@@ -1990,13 +1988,14 @@ export class HttpProvider {
     return response.json()
   }
 
-  public async queryItem<I extends QueryItem>(
+  // a query item of the node; ProviderInstance.queryAssets, queryTags, ... give it its types
+  public async sendQueryItem(
     nodeUri: string,
-    item: I,
-    request: QueryItemRequests[I],
+    item: QueryItem,
+    request: object,
     signal?: AbortSignal,
     authorization?: string
-  ): Promise<QueryResult<QueryItemResults[I]>> {
+  ): Promise<QueryResult> {
     const path = `query/${item}`
     const response = await this.postQuery(nodeUri, path, request, signal, authorization)
     if (!response.ok) throw await this.toProviderError(response)
