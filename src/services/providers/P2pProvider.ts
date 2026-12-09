@@ -70,7 +70,11 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
-  QueryResult
+  QueryResult,
+  SubsidyEventRecord,
+  SubsidyEventsFilter,
+  SubsidyProviderRecord,
+  SubsidyProvidersFilter
 } from '../../@types/index.js'
 import {
   PROTOCOL_COMMANDS,
@@ -2696,6 +2700,58 @@ export class P2pProvider {
       LoggerInstance.error('P2P getEscrowEvents failed:', e)
       return []
     }
+  }
+
+  /**
+   * Queries indexed subsidy-provider events via the P2P GET_SUBSIDY_EVENTS command (node 6.1.0+).
+   * Throws on failure; a node error carries its status as `httpStatus` (501 = older node).
+   * @param {OceanNode} nodeUri - peerId/multiaddr of the node
+   * @param {SubsidyEventsFilter} [filter] - optional equality / range filters and pagination
+   * @param {AbortSignal} [signal] - optional abort signal to cancel the request
+   * @return {Promise<SubsidyEventRecord[]>} the matching event rows; throws on failure
+   */
+  public async getSubsidyEvents(
+    nodeUri: OceanNode,
+    filter: SubsidyEventsFilter = {},
+    signal?: AbortSignal
+  ): Promise<SubsidyEventRecord[]> {
+    const result = await this.sendP2pCommand(
+      nodeUri,
+      PROTOCOL_COMMANDS.GET_SUBSIDY_EVENTS,
+      { ...filter },
+      null,
+      signal
+    )
+    if (!Array.isArray(result)) {
+      throw new Error('P2P getSubsidyEvents: the node reply is not an array')
+    }
+    return result
+  }
+
+  /**
+   * Queries the indexed subsidy-provider registry via the P2P GET_SUBSIDY_PROVIDERS command (node 6.1.0+).
+   * Throws on failure; a node error carries its status as `httpStatus`.
+   * @param {OceanNode} nodeUri - peerId/multiaddr of the node
+   * @param {SubsidyProvidersFilter} [filter] - optional equality filters and pagination
+   * @param {AbortSignal} [signal] - optional abort signal to cancel the request
+   * @return {Promise<SubsidyProviderRecord[]>} the matching provider rows; throws on failure
+   */
+  public async getSubsidyProviders(
+    nodeUri: OceanNode,
+    filter: SubsidyProvidersFilter = {},
+    signal?: AbortSignal
+  ): Promise<SubsidyProviderRecord[]> {
+    const result = await this.sendP2pCommand(
+      nodeUri,
+      PROTOCOL_COMMANDS.GET_SUBSIDY_PROVIDERS,
+      { ...filter },
+      null,
+      signal
+    )
+    if (!Array.isArray(result)) {
+      throw new Error('P2P getSubsidyProviders: the node reply is not an array')
+    }
+    return result
   }
 
   /**

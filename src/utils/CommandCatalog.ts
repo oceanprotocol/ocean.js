@@ -337,6 +337,16 @@ const SEED: CatalogSeed[] = [
     command: PROTOCOL_COMMANDS.GET_ESCROW_EVENTS,
     description: 'Query escrow events',
     category: 'other'
+  },
+  {
+    command: PROTOCOL_COMMANDS.GET_SUBSIDY_EVENTS,
+    description: 'Query subsidy events',
+    category: 'other'
+  },
+  {
+    command: PROTOCOL_COMMANDS.GET_SUBSIDY_PROVIDERS,
+    description: 'Query subsidy providers',
+    category: 'other'
   }
 ]
 
