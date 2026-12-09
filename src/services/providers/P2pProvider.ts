@@ -70,6 +70,9 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
+  QueryItem,
+  QueryItemRequests,
+  QueryItemResults,
   QueryResult
 } from '../../@types/index.js'
 import {
@@ -104,6 +107,16 @@ import { fromString as uint8ArrayFromString } from 'uint8arrays/from-string'
 
 export const OCEAN_P2P_PROTOCOL = '/ocean/nodes/1.0.0'
 const OCEAN_DHT_PROTOCOL = '/ocean/nodes/1.0.0/kad/1.0.0'
+
+const QUERY_ITEM_COMMANDS: Record<QueryItem, string> = {
+  assets: PROTOCOL_COMMANDS.QUERY_ASSETS,
+  orders: PROTOCOL_COMMANDS.QUERY_ORDERS,
+  tags: PROTOCOL_COMMANDS.QUERY_TAGS,
+  owners: PROTOCOL_COMMANDS.QUERY_OWNERS,
+  stats: PROTOCOL_COMMANDS.QUERY_STATS,
+  escrowEvents: PROTOCOL_COMMANDS.QUERY_ESCROW_EVENTS,
+  accessLists: PROTOCOL_COMMANDS.QUERY_ACCESS_LISTS
+}
 /**
  * Total retries one P2P command may make, across every kind of failure. One budget
  * for the whole command rather than one per failure kind — see `sendP2pCommand`.
@@ -3570,9 +3583,27 @@ export class P2pProvider {
     request: SearchQuery,
     signal?: AbortSignal
   ): Promise<QueryResult> {
+    return this.sendQuery(nodeUri, PROTOCOL_COMMANDS.QUERY, request, signal)
+  }
+
+  public async queryItem<I extends QueryItem>(
+    nodeUri: OceanNode,
+    item: I,
+    request: QueryItemRequests[I],
+    signal?: AbortSignal
+  ): Promise<QueryResult<QueryItemResults[I]>> {
+    return this.sendQuery(nodeUri, QUERY_ITEM_COMMANDS[item], request, signal)
+  }
+
+  private async sendQuery(
+    nodeUri: OceanNode,
+    command: string,
+    request: object,
+    signal?: AbortSignal
+  ): Promise<QueryResult> {
     const result = await this.sendP2pCommand(
       nodeUri,
-      PROTOCOL_COMMANDS.QUERY,
+      command,
       { query: request },
       null,
       signal

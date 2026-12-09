@@ -56,6 +56,9 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
+  QueryItem,
+  QueryItemRequests,
+  QueryItemResults,
   QueryResult
 } from '../../@types/index.js'
 import {
@@ -935,6 +938,7 @@ export class BaseProvider {
     return this.getImpl(nodeUri).validateDdo(nodeUri, ddo, signerOrAuthToken, signal)
   }
 
+  /** @deprecated POST /api/query keeps the request of 6.0.0; use `queryItem`. */
   public async query(
     nodeUri: OceanNode,
     request: SearchQuery,
@@ -942,6 +946,17 @@ export class BaseProvider {
     authorization?: string
   ): Promise<QueryResult> {
     return this.getImpl(nodeUri).query(nodeUri, request, signal, authorization)
+  }
+
+  /** One query item of the node: POST /api/query/{item}, or its P2P command. */
+  public async queryItem<I extends QueryItem>(
+    nodeUri: OceanNode,
+    item: I,
+    request: QueryItemRequests[I],
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<QueryItemResults[I]>> {
+    return this.getImpl(nodeUri).queryItem(nodeUri, item, request, signal, authorization)
   }
 
   /** Waits for the DDO (or its `txid` update); null after `maxRetries` (max 500). */
@@ -1247,6 +1262,7 @@ export class BaseProvider {
    * @param {EscrowEventsFilter} [filter] - optional equality / range filters and pagination
    * @param {AbortSignal} [signal] - optional abort signal to cancel the request
    * @return {Promise<EscrowEventRecord[]>} the matching event rows, or [] on failure
+   * @deprecated the node keeps this route as in 6.0.0; use `queryItem(nodeUri, 'escrowEvents', …)`
    */
   public async getEscrowEvents(
     nodeUri: OceanNode,
@@ -1264,6 +1280,7 @@ export class BaseProvider {
    * @param {EscrowEventsFilter} [filter] - optional equality / range filters and starting offset
    * @param {AbortSignal} [signal] - optional abort signal to cancel the request
    * @return {Promise<EscrowEventRecord[]>} all matching event rows, or [] on failure
+   * @deprecated it pages the deprecated `getEscrowEvents`; page `queryItem(nodeUri, 'escrowEvents', …)`
    */
   public async getAllEscrowEvents(
     nodeUri: OceanNode,

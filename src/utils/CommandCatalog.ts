@@ -59,6 +59,41 @@ const SEED: CatalogSeed[] = [
     category: 'data'
   },
   {
+    command: PROTOCOL_COMMANDS.QUERY_ASSETS,
+    description: 'Query assets',
+    category: 'data'
+  },
+  {
+    command: PROTOCOL_COMMANDS.QUERY_ORDERS,
+    description: 'Query orders',
+    category: 'data'
+  },
+  {
+    command: PROTOCOL_COMMANDS.QUERY_TAGS,
+    description: 'Query the top tags',
+    category: 'data'
+  },
+  {
+    command: PROTOCOL_COMMANDS.QUERY_OWNERS,
+    description: 'Query the top publishers',
+    category: 'data'
+  },
+  {
+    command: PROTOCOL_COMMANDS.QUERY_STATS,
+    description: 'Query the asset and order totals of each chain',
+    category: 'data'
+  },
+  {
+    command: PROTOCOL_COMMANDS.QUERY_ESCROW_EVENTS,
+    description: 'Query escrow events',
+    category: 'other'
+  },
+  {
+    command: PROTOCOL_COMMANDS.QUERY_ACCESS_LISTS,
+    description: 'Query access lists',
+    category: 'data'
+  },
+  {
     command: PROTOCOL_COMMANDS.NONCE,
     description: 'Get the current nonce for an address',
     category: 'auth'

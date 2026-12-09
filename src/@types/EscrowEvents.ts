@@ -20,7 +20,7 @@ export type EscrowEventType =
 /**
  * Numeric range bound for a range filter. `min`/`max` are inclusive, `gt`/`lt` exclusive.
  * uint256 bounds must be passed as strings (the node compares them with BigInt).
- * Note: `gt`/`lt` only take effect over the P2P transport — the HTTP REST route reads only
+ * Note: `gt`/`lt` only take effect over the P2P transport — GET /api/services/escrow/events reads only
  * `min`/`max`, so `gt`/`lt` are dropped (with a warning) when querying an HTTP node.
  */
 export interface RangeFilter {
