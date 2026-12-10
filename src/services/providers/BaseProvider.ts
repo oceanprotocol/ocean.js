@@ -916,9 +916,16 @@ export class BaseProvider {
     consumer: Signer,
     token: string,
     nodeUri: OceanNode,
+    options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<{ success: boolean }> {
-    return this.getImpl(nodeUri).invalidateAuthToken(consumer, token, nodeUri, signal)
+    return this.getImpl(nodeUri).invalidateAuthToken(
+      consumer,
+      token,
+      nodeUri,
+      options,
+      signal
+    )
   }
 
   public async resolveDdo(

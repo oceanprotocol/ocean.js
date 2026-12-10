@@ -98,3 +98,56 @@ export async function resolveVerifiedIssuer(
   }
   return peerId
 }
+
+/**
+ * OJ-03 forwarding protection (#2225): read the expected (pinned) issuer peerId from an HTTP
+ * node URI's `?nodeId=<peerId>` query parameter. Returns the canonical peerId string, or null
+ * when the URI carries no (valid) pin — the caller then skips the target check, exactly like
+ * P2P when the node URI carries no peerId. A malformed pin is treated as absent (the node
+ * rejects a genuinely bad peerId at mint time anyway); it must never throw here, or a typo'd
+ * pin would break every call instead of just failing the match.
+ */
+export function extractHttpTargetPeerId(nodeUri: string): string | null {
+  try {
+    const raw = new URL(nodeUri).searchParams.get('nodeId')
+    if (!raw) return null
+    return peerIdFromString(raw).toString()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * OJ-03 forwarding protection (#2225): confirm the VERIFIED issuer is the node the caller
+ * targeted. The challenge proves whoever answered controls `issuerPeerId`; the pin proves that
+ * peer is the one the caller meant — without it, a relaying endpoint can forward our challenge
+ * to a different (honest) node and have us sign a token/command for a peerId we never meant to
+ * trust. Mirrors P2P's check (same comparison, same bypass): skips when nothing is pinned, and
+ * only an explicit `allowUnverifiedIssuer === true` bypasses the match, so a stray truthy value
+ * can never silently disable the relay-protection check.
+ *
+ * @param issuerPeerId the verified issuer peerId (from the OJ-03 challenge)
+ * @param targetPeerId the pinned target peerId (from `?nodeId=` or `AuthTokenOptions.expectedPeerId`)
+ * @param options auth-token options (only `allowUnverifiedIssuer` consulted here)
+ * @param what what is being signed, for the error message
+ */
+export function assertIssuerMatchesTarget(
+  issuerPeerId: string,
+  targetPeerId: string | null | undefined,
+  options?: AuthTokenOptions,
+  what: 'a token' | 'the command' = 'a token'
+): void {
+  if (!targetPeerId || options?.allowUnverifiedIssuer === true) return
+  let sameTarget: boolean
+  try {
+    sameTarget = peerIdFromString(targetPeerId).equals(peerIdFromString(issuerPeerId))
+  } catch {
+    sameTarget = targetPeerId === issuerPeerId
+  }
+  if (!sameTarget) {
+    throw new Error(
+      'OJ-03: the verified issuer peerId does not match the targeted node; refusing to sign ' +
+        `${what}.`
+    )
+  }
+}

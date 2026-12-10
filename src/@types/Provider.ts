@@ -439,6 +439,14 @@ export interface AuthTokenOptions {
    * OJ-03 risk — logged loudly. (plan §8.1 / §11 L1)
    */
   allowUnverifiedIssuer?: boolean
+  /**
+   * Expected issuer peerId for the targeted node (OJ-03 forwarding protection, #2225): when set,
+   * the node that answers the status challenge must prove control of THIS peerId — a relaying
+   * endpoint cannot have us mint a token for a different node. Equivalent to `?nodeId=<peerId>`
+   * on the node URI; the option wins when both are given. Omitted ⇒ no target check (same as
+   * P2P without a peerId in the node URI).
+   */
+  expectedPeerId?: string
 }
 
 /** Command category for the user-facing catalog. */
