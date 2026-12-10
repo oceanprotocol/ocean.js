@@ -71,6 +71,7 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
+  QueryItem,
   QueryResult,
   SubsidyEventRecord,
   SubsidyEventsFilter,
@@ -109,6 +110,16 @@ import { fromString as uint8ArrayFromString } from 'uint8arrays/from-string'
 
 export const OCEAN_P2P_PROTOCOL = '/ocean/nodes/1.0.0'
 const OCEAN_DHT_PROTOCOL = '/ocean/nodes/1.0.0/kad/1.0.0'
+
+const QUERY_ITEM_COMMANDS: Record<QueryItem, string> = {
+  [QueryItem.ASSETS]: PROTOCOL_COMMANDS.QUERY_ASSETS,
+  [QueryItem.ORDERS]: PROTOCOL_COMMANDS.QUERY_ORDERS,
+  [QueryItem.TAGS]: PROTOCOL_COMMANDS.QUERY_TAGS,
+  [QueryItem.OWNERS]: PROTOCOL_COMMANDS.QUERY_OWNERS,
+  [QueryItem.STATS]: PROTOCOL_COMMANDS.QUERY_STATS,
+  [QueryItem.ESCROW_EVENTS]: PROTOCOL_COMMANDS.QUERY_ESCROW_EVENTS,
+  [QueryItem.ACCESS_LISTS]: PROTOCOL_COMMANDS.QUERY_ACCESS_LISTS
+}
 /**
  * Total retries one P2P command may make, across every kind of failure. One budget
  * for the whole command rather than one per failure kind — see `sendP2pCommand`.
@@ -3646,13 +3657,42 @@ export class P2pProvider {
   public async query(
     nodeUri: OceanNode,
     request: SearchQuery,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult> {
+    return this.sendQuery(
+      nodeUri,
+      PROTOCOL_COMMANDS.QUERY,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  // a query item of the node; ProviderInstance.queryAssets, queryTags, ... give it its types
+  public async sendQueryItem(
+    nodeUri: OceanNode,
+    item: QueryItem,
+    request: object,
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult> {
+    const command = QUERY_ITEM_COMMANDS[item]
+    return this.sendQuery(nodeUri, command, request, signal, authorization)
+  }
+
+  private async sendQuery(
+    nodeUri: OceanNode,
+    command: string,
+    request: object,
+    signal?: AbortSignal,
+    authorization?: string
   ): Promise<QueryResult> {
     const result = await this.sendP2pCommand(
       nodeUri,
-      PROTOCOL_COMMANDS.QUERY,
+      command,
       { query: request },
-      null,
+      authorization ?? null,
       signal
     )
     if (!Array.isArray(result?.results)) {

@@ -58,7 +58,20 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
+  QueryItem,
   QueryResult,
+  AccessListRecord,
+  AccessListsQuery,
+  AssetsQuery,
+  ChainStats,
+  EscrowEventsQuery,
+  OrderRecord,
+  OrdersQuery,
+  OwnerStats,
+  OwnersQuery,
+  StatsQuery,
+  TagStats,
+  TagsQuery,
   SubsidyEventRecord,
   SubsidyEventsFilter,
   SubsidyProviderRecord,
@@ -1047,6 +1060,7 @@ export class BaseProvider {
     return this.getImpl(nodeUri).validateDdo(nodeUri, ddo, signerOrAuthToken, signal)
   }
 
+  /** @deprecated POST /api/query keeps the request of 6.0.0; use queryAssets, queryOrders or queryTags. */
   public async query(
     nodeUri: OceanNode,
     request: SearchQuery,
@@ -1054,6 +1068,123 @@ export class BaseProvider {
     authorization?: string
   ): Promise<QueryResult> {
     return this.getImpl(nodeUri).query(nodeUri, request, signal, authorization)
+  }
+
+  // The query items of the node: POST /api/query/{item} over HTTP, the command
+  // query{Item} over P2P. Each answers { results, totalResults }.
+
+  /** The assets that match the filter, one page; v4 and v5 DDOs in one sorted list. */
+  public async queryAssets(
+    nodeUri: OceanNode,
+    request: AssetsQuery = {},
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<Asset>> {
+    return this.getImpl(nodeUri).sendQueryItem(
+      nodeUri,
+      QueryItem.ASSETS,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  /** The orders of an account or an asset, the newest first. */
+  public async queryOrders(
+    nodeUri: OceanNode,
+    request: OrdersQuery,
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<OrderRecord>> {
+    return this.getImpl(nodeUri).sendQueryItem(
+      nodeUri,
+      QueryItem.ORDERS,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  /** The top tags of the assets that match, in lower case. */
+  public async queryTags(
+    nodeUri: OceanNode,
+    request: TagsQuery = {},
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<TagStats>> {
+    return this.getImpl(nodeUri).sendQueryItem(
+      nodeUri,
+      QueryItem.TAGS,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  /** The top publishers of the assets that match, in lower case. */
+  public async queryOwners(
+    nodeUri: OceanNode,
+    request: OwnersQuery = {},
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<OwnerStats>> {
+    return this.getImpl(nodeUri).sendQueryItem(
+      nodeUri,
+      QueryItem.OWNERS,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  /** The number of assets and the sum of their orders, for each chain. */
+  public async queryStats(
+    nodeUri: OceanNode,
+    request: StatsQuery = {},
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<ChainStats>> {
+    return this.getImpl(nodeUri).sendQueryItem(
+      nodeUri,
+      QueryItem.STATS,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  /** The escrow events that match, one page, the newest block first. */
+  public async queryEscrowEvents(
+    nodeUri: OceanNode,
+    request: EscrowEventsQuery = {},
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<EscrowEventRecord>> {
+    const node = this.getImpl(nodeUri)
+    return node.sendQueryItem(
+      nodeUri,
+      QueryItem.ESCROW_EVENTS,
+      request,
+      signal,
+      authorization
+    )
+  }
+
+  /** The access list contracts that match, with their users, the newest deployment first. */
+  public async queryAccessLists(
+    nodeUri: OceanNode,
+    request: AccessListsQuery = {},
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult<AccessListRecord>> {
+    const node = this.getImpl(nodeUri)
+    return node.sendQueryItem(
+      nodeUri,
+      QueryItem.ACCESS_LISTS,
+      request,
+      signal,
+      authorization
+    )
   }
 
   /** Waits for the DDO (or its `txid` update); null after `maxRetries` (max 500). */
@@ -1359,6 +1490,7 @@ export class BaseProvider {
    * @param {EscrowEventsFilter} [filter] - optional equality / range filters and pagination
    * @param {AbortSignal} [signal] - optional abort signal to cancel the request
    * @return {Promise<EscrowEventRecord[]>} the matching event rows, or [] on failure
+   * @deprecated the node keeps this route as in 6.0.0; use `queryEscrowEvents`
    */
   public async getEscrowEvents(
     nodeUri: OceanNode,
@@ -1376,6 +1508,7 @@ export class BaseProvider {
    * @param {EscrowEventsFilter} [filter] - optional equality / range filters and starting offset
    * @param {AbortSignal} [signal] - optional abort signal to cancel the request
    * @return {Promise<EscrowEventRecord[]>} all matching event rows, or [] on failure
+   * @deprecated it pages the deprecated `getEscrowEvents`; page `queryEscrowEvents`
    */
   public async getAllEscrowEvents(
     nodeUri: OceanNode,

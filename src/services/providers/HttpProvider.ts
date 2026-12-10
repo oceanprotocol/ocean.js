@@ -49,6 +49,7 @@ import {
   EscrowEventRecord,
   EscrowEventsFilter,
   SearchQuery,
+  QueryItem,
   QueryResult,
   SubsidyEventRecord,
   SubsidyEventsFilter,
@@ -2086,7 +2087,41 @@ export class HttpProvider {
     signal?: AbortSignal,
     authorization?: string
   ): Promise<QueryResult> {
-    const response = await fetch(`${this.baseUrl(nodeUri)}/api/query`, {
+    const response = await this.postQuery(
+      nodeUri,
+      'query',
+      request,
+      signal,
+      authorization
+    )
+    if (!response.ok) {
+      throw new Error(`Query failed: ${response.status} ${await response.text()}`)
+    }
+    return response.json()
+  }
+
+  // a query item of the node; ProviderInstance.queryAssets, queryTags, ... give it its types
+  public async sendQueryItem(
+    nodeUri: string,
+    item: QueryItem,
+    request: object,
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<QueryResult> {
+    const path = `query/${item}`
+    const response = await this.postQuery(nodeUri, path, request, signal, authorization)
+    if (!response.ok) throw await this.toProviderError(response)
+    return response.json()
+  }
+
+  private postQuery(
+    nodeUri: string,
+    path: string,
+    request: object,
+    signal?: AbortSignal,
+    authorization?: string
+  ): Promise<Response> {
+    return fetch(`${this.baseUrl(nodeUri)}/api/${path}`, {
       method: 'POST',
       body: JSON.stringify(request),
       headers: {
@@ -2095,10 +2130,6 @@ export class HttpProvider {
       },
       signal
     })
-    if (!response.ok) {
-      throw new Error(`Query failed: ${response.status} ${await response.text()}`)
-    }
-    return response.json()
   }
 
   public async createPersistentStorageBucket(
