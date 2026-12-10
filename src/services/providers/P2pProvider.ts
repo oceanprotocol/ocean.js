@@ -12,7 +12,7 @@ import { peerIdFromString } from '@libp2p/peer-id'
 import { isLoopback, isPrivate } from '@libp2p/utils'
 import { multiaddr, type Multiaddr } from '@multiformats/multiaddr'
 import { WebSockets, WebSocketsSecure } from '@multiformats/multiaddr-matcher'
-import { Signer, isAddress } from 'ethers'
+import { isAddress } from 'ethers'
 import { sleep, buildCollectFeesParams } from '../../utils/General.js'
 import { LoggerInstance } from '../../utils/Logger.js'
 import { concatUint8Arrays } from '../../utils/bytes.js'
@@ -65,7 +65,8 @@ import {
   ServicePayment,
   OceanNode,
   NodeP2P,
-  SignerOrAuthTokenOrSignature,
+  SignerOrAuthTokenOrSignatureOrSignatureFunction,
+  SignerOrSignatureFunction,
   CompleteSignature,
   EscrowEventRecord,
   EscrowEventsFilter,
@@ -85,7 +86,6 @@ import {
   CollectFeesResult,
   AuthTokenOptions
 } from '../../@types/Provider.js'
-import { signRequest } from '../../utils/SignatureUtils.js'
 import { prepareAuthTokenRequest, normalizeAuthTokenArgs } from '../../utils/AuthToken.js'
 import {
   generateClientChallenge,
@@ -97,7 +97,8 @@ import {
   getSignature,
   getAuthorization,
   isAgentSignature,
-  assertAdminSigner
+  assertAdminSigner,
+  signAuthTokenMessage
 } from './BaseProvider.js'
 import { eciesencrypt } from '../../utils/eciesencrypt.js'
 import { assertServiceResultTarget } from './serviceResult.js'
@@ -2090,13 +2091,13 @@ export class P2pProvider {
     return status.publicKey
   }
 
-  protected getAuthorization(s: SignerOrAuthTokenOrSignature) {
+  protected getAuthorization(s: SignerOrAuthTokenOrSignatureOrSignatureFunction) {
     return getAuthorization(s)
   }
 
   private async getSignedCommandParams(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     command: string,
     signal?: AbortSignal
   ): Promise<CompleteSignature> {
@@ -2135,7 +2136,15 @@ export class P2pProvider {
       }
     }
     if (!issuerPeerId) throw new Error('Could not resolve node peerId for signature.')
-    const signature = await getSignature(signerOrAuthToken, nonce, command, issuerPeerId)
+    // Pass the already-resolved consumerAddress so the signed message and the submitted address
+    // cannot diverge if the credential's address is mutated during the awaits above.
+    const signature = await getSignature(
+      signerOrAuthToken,
+      nonce,
+      command,
+      issuerPeerId,
+      consumerAddress
+    )
     return { consumerAddress, nonce, signature }
   }
 
@@ -2322,7 +2331,7 @@ export class P2pProvider {
     nodeUri: OceanNode,
     command: string,
     body: Record<string, any>,
-    signerOrAuthToken?: SignerOrAuthTokenOrSignature | null,
+    signerOrAuthToken?: SignerOrAuthTokenOrSignatureOrSignatureFunction | null,
     signal?: AbortSignal,
     requestBody?: P2PRequestBodyStream,
     // Admin commands opt in: a dial-failure reply ("Cannot connect to peer") must RAISE a typed
@@ -2386,7 +2395,7 @@ export class P2pProvider {
     nodeUri: OceanNode,
     command: string,
     body: Record<string, any>,
-    signerOrAuthToken?: SignerOrAuthTokenOrSignature | null,
+    signerOrAuthToken?: SignerOrAuthTokenOrSignatureOrSignatureFunction | null,
     signal?: AbortSignal,
     requestBody?: P2PRequestBodyStream,
     lastAttempt: boolean = true,
@@ -2862,7 +2871,7 @@ export class P2pProvider {
     data: any,
     chainId: number,
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     _policyServer?: any,
     signal?: AbortSignal
   ): Promise<string> {
@@ -3039,7 +3048,7 @@ export class P2pProvider {
     fileIndex: number,
     transferTxId: string,
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     policyServer?: any,
     userCustomParameters?: UserCustomParameters,
     signal?: AbortSignal
@@ -3143,7 +3152,7 @@ export class P2pProvider {
    */
   public async computeStart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     computeEnv: string,
     datasets: ComputeAsset[],
     algorithm: ComputeAlgorithm,
@@ -3216,7 +3225,7 @@ export class P2pProvider {
    */
   public async freeComputeStart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     computeEnv: string,
     datasets: ComputeAsset[],
     algorithm: ComputeAlgorithm,
@@ -3280,7 +3289,7 @@ export class P2pProvider {
    */
   public async computeStreamableLogs(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     signal?: AbortSignal
   ): Promise<any> {
@@ -3316,7 +3325,7 @@ export class P2pProvider {
   public async computeStop(
     jobId: string,
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     agreementId?: string,
     signal?: AbortSignal
   ): Promise<ComputeJob | ComputeJob[]> {
@@ -3354,7 +3363,7 @@ export class P2pProvider {
    */
   public async computeStatus(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId?: string,
     agreementId?: string,
     signal?: AbortSignal,
@@ -3401,7 +3410,7 @@ export class P2pProvider {
    */
   public async getComputeResult(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     index: number,
     offset: number = 0,
@@ -3514,7 +3523,7 @@ export class P2pProvider {
    */
   public async getComputeResultUrl(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     index: number
   ): Promise<string> {
@@ -3526,16 +3535,20 @@ export class P2pProvider {
   }
 
   /**
-   * Generate an auth token via P2P (auto-signs with Signer).
+   * Generate an auth token via P2P. Signs with the given Signer or SignatureFunction
+   * (the latter lets an ERC-1271 smart account sign the raw message itself).
    */
   public async generateAuthToken(
-    consumer: Signer,
+    consumer: SignerOrSignatureFunction,
     nodeUri: OceanNode,
     options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<string> {
     const { opts, abortSignal } = normalizeAuthTokenArgs(options, signal)
-    const address = await consumer.getAddress()
+    // Snapshot chainId before any await: the caller still holds `options`, and mutating its chainId
+    // while the signing callback is pending must not retarget the request to a different chain.
+    const chainId = opts?.chainId
+    const address = await getConsumerAddress(consumer)
     const nonce = ((await this.getNonce(nodeUri, address, abortSignal)) + 1).toString()
 
     // OJ-03: verify the issuer identity (plan §9.1 — the same challenge-response on P2P too).
@@ -3571,12 +3584,21 @@ export class P2pProvider {
       options: opts,
       maxTokenLifetime: status?.authTokenPolicy?.maxTokenLifetime
     })
-    const signature = await signRequest(consumer, prepared.message)
+    // A Signer keccak-pre-hashes via signRequest; a SignatureFunction (e.g. an ERC-1271 smart
+    // account) signs the raw prepared message itself. signAuthTokenMessage dispatches on which.
+    const signature = await signAuthTokenMessage(consumer, prepared.message)
+
+    // chainId is NOT signed — the node uses it only to pick the RPC for the ERC-1271 check, which
+    // it skips on the token path when no chainId is pinned. Required for a smart-account signer.
+    const body =
+      chainId !== undefined
+        ? { ...prepared.body, signature, chainId }
+        : { ...prepared.body, signature }
 
     const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN,
-      { ...prepared.body, signature },
+      body,
       null,
       abortSignal
     )
@@ -3645,7 +3667,7 @@ export class P2pProvider {
   public async validateDdo(
     nodeUri: OceanNode,
     ddo: DDO,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<ValidateMetadata> {
     const {
@@ -3682,12 +3704,13 @@ export class P2pProvider {
    * Invalidate an auth token via P2P.
    */
   public async invalidateAuthToken(
-    consumer: Signer,
+    consumer: SignerOrSignatureFunction,
     token: string,
     nodeUri: OceanNode,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    chainId?: number
   ): Promise<{ success: boolean }> {
-    const consumerAddress = await consumer.getAddress()
+    const consumerAddress = await getConsumerAddress(consumer)
     const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
     // The node binds EVERY signed command's message to its own peerId (OJ-03), not just
     // createAuthToken. Resolve + verify the issuer peerId and include it in the signed message,
@@ -3699,12 +3722,21 @@ export class P2pProvider {
       consumer,
       nonce,
       PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN,
-      issuerPeerId
+      issuerPeerId,
+      consumerAddress
     )
+    // chainId (unsigned) lets the node verify a smart-account ERC-1271 signature; omitted for EOAs.
+    const body: Record<string, any> = {
+      address: consumerAddress,
+      signature,
+      token,
+      nonce
+    }
+    if (chainId !== undefined) body.chainId = chainId
     return this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN,
-      { address: consumerAddress, signature, token, nonce },
+      body,
       null,
       signal
     )
@@ -3770,7 +3802,7 @@ export class P2pProvider {
    */
   public async initializePSVerification(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     request: PolicyServerInitializeCommand,
     signal?: AbortSignal
   ): Promise<any> {
@@ -3808,7 +3840,7 @@ export class P2pProvider {
    */
   private async sendAdminCommand(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     command: string,
     params: Record<string, any>,
     signal?: AbortSignal,
@@ -3841,7 +3873,7 @@ export class P2pProvider {
   /** Admin: stops the node process (mutating, signer only). The node exits about 2 seconds after replying. */
   public async stopNode(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<void> {
     await this.sendAdminCommand(
@@ -3856,7 +3888,7 @@ export class P2pProvider {
   /** Admin: stops a compute job of any owner. `jobId` is `<clusterHash>-<jobId>` (mutating, signer only). */
   public async adminStopJob(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     signal?: AbortSignal
   ): Promise<any> {
@@ -3872,7 +3904,7 @@ export class P2pProvider {
   /** Admin: reindexes one transaction (mutating, signer only). */
   public async reindexTx(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     chainId: number,
     txId: string,
     signal?: AbortSignal
@@ -3889,7 +3921,7 @@ export class P2pProvider {
   /** Admin: reindexes a chain, optionally from `block` (mutating, signer only). */
   public async reindexChain(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     chainId: number,
     block?: number,
     signal?: AbortSignal
@@ -3908,7 +3940,7 @@ export class P2pProvider {
   /** Admin: starts or stops the indexing thread, optionally for one chain (mutating, signer only). */
   public async handleIndexingThread(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     action: IndexingThreadAction,
     chainId?: number,
     signal?: AbortSignal
@@ -3927,7 +3959,7 @@ export class P2pProvider {
   /** Admin: transfers collected fees; omitting `tokenAmount` sweeps the balance (mutating, signer only). */
   public async collectFees(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     p: CollectFeesParams,
     signal?: AbortSignal
   ): Promise<CollectFeesResult> {
@@ -3943,7 +3975,7 @@ export class P2pProvider {
   /** Admin: fetches one log entry by id (read-only: accepts a signer or a scoped auth token). */
   public async getNodeLog(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     logId: string,
     signal?: AbortSignal
   ): Promise<NodeLogEntry> {
@@ -3960,7 +3992,7 @@ export class P2pProvider {
   /** Admin: fetches the node config (read-only: accepts a signer or a scoped auth token). */
   public async getNodeConfig(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<Record<string, any>> {
     return this.sendAdminCommand(
@@ -3976,7 +4008,7 @@ export class P2pProvider {
   /** Admin: shallow-merges `config` into the node config (mutating, signer only). */
   public async setNodeConfig(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     config: Record<string, any>,
     signal?: AbortSignal
   ): Promise<Record<string, any>> {
@@ -3999,14 +4031,14 @@ export class P2pProvider {
    * `address + nonce + 'setMaintenance'` and `enabled` is sent as a real boolean, which the
    * node requires.
    * @param {OceanNode} nodeUri - The node peerId / multiaddr.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer / auth token.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer / auth token.
    * @param {boolean} enabled - true to start draining, false to resume.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<{ maintenance: boolean }>} The node's resulting maintenance state.
    */
   public async setMaintenance(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     enabled: boolean,
     signal?: AbortSignal
   ): Promise<{ maintenance: boolean }> {
@@ -4034,7 +4066,7 @@ export class P2pProvider {
    */
   public async downloadNodeLogs(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     startTime: string,
     endTime: string,
     maxLogs?: number,
@@ -4097,7 +4129,7 @@ export class P2pProvider {
 
   public async createPersistentStorageBucket(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     payload: PersistentStorageCreateBucketRequest,
     signal?: AbortSignal
   ): Promise<{
@@ -4127,7 +4159,7 @@ export class P2pProvider {
 
   public async updatePersistentStorageBucket(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     label: string | null,
     signal?: AbortSignal
@@ -4149,7 +4181,7 @@ export class P2pProvider {
 
   public async getPersistentStorageBuckets(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     owner: string,
     signal?: AbortSignal
   ): Promise<PersistentStorageBucket[]> {
@@ -4171,7 +4203,7 @@ export class P2pProvider {
 
   public async listPersistentStorageFiles(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     signal?: AbortSignal
   ): Promise<PersistentStorageFileEntry[]> {
@@ -4193,7 +4225,7 @@ export class P2pProvider {
 
   public async getPersistentStorageFileObject(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     signal?: AbortSignal
@@ -4224,7 +4256,7 @@ export class P2pProvider {
    * the stream is reset so the peer stops sending, and the concurrency slot is
    * released from the generator's `finally`.
    * @param {OceanNode} nodeUri The provider node (peerId / multiaddr).
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
    * @param {string} bucketId The bucket holding the file.
    * @param {string} fileName The name of the file to download.
    * @param {number} [offset=0] Byte offset to resume the download from, sent to the node in the request payload. Must be a non-negative safe integer.
@@ -4233,7 +4265,7 @@ export class P2pProvider {
    */
   public async downloadPersistentStorageFile(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     offset: number = 0,
@@ -4330,7 +4362,7 @@ export class P2pProvider {
 
   public async uploadPersistentStorageFile(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     content: P2PRequestBodyStream,
@@ -4354,7 +4386,7 @@ export class P2pProvider {
 
   public async deletePersistentStorageFile(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     signal?: AbortSignal
@@ -4404,7 +4436,7 @@ export class P2pProvider {
 
   public async serviceStart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     params: ServiceStartParams,
     signal?: AbortSignal
   ): Promise<ServiceJob[]> {
@@ -4431,7 +4463,7 @@ export class P2pProvider {
 
   public async serviceStop(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     signal?: AbortSignal
   ): Promise<ServiceJob[]> {
@@ -4453,7 +4485,7 @@ export class P2pProvider {
 
   public async serviceExtend(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     additionalDuration: number,
     payment: ServicePayment,
@@ -4502,7 +4534,7 @@ export class P2pProvider {
    */
   public async serviceRestart(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     params?: ServiceRestartParams,
     signal?: AbortSignal
@@ -4561,7 +4593,7 @@ export class P2pProvider {
    */
   public async getServiceStatus(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId?: string,
     signal?: AbortSignal,
     includeMetrics?: boolean
@@ -4594,7 +4626,7 @@ export class P2pProvider {
    */
   public async getServices(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     filters?: ServiceListFilters,
     signal?: AbortSignal
   ): Promise<ServiceJobListed[]> {
@@ -4626,7 +4658,7 @@ export class P2pProvider {
    */
   public async serviceGetStreamableLogs(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     since?: string,
     signal?: AbortSignal
@@ -4655,7 +4687,7 @@ export class P2pProvider {
    * slot), and the returned generator streams the zip with flow control, resetting the stream
    * and releasing the slot however iteration ends.
    * @param {OceanNode} nodeUri The provider node (peerId / multiaddr).
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
    * @param {string} serviceId The service.
    * @param {number | 'live'} index An `index` from the service's `outputArchives` (see getServiceStatus), or `'live'` for a zip of the running container's /data/outputs, built as it is read.
    * @param {number} [offset=0] Byte offset to resume an archive download from. Must be a non-negative safe integer; not supported with `'live'`.
@@ -4664,7 +4696,7 @@ export class P2pProvider {
    */
   public async serviceGetResult(
     nodeUri: OceanNode,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     index: number | 'live',
     offset: number = 0,

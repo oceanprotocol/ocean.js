@@ -408,7 +408,50 @@ export interface CompleteSignature {
   signature: string
 }
 
+/**
+ * A caller-supplied signing callback paired with the consumer address it signs for.
+ *
+ * `signMessage` receives the RAW request message that ocean.js builds (e.g.
+ * `address + nonce + command + issuerPeerId`, or the create-auth-token message) and must
+ * return a signature the target node will accept for `address`. The callback OWNS its own
+ * hashing: an EOA-backed implementation reproduces {@link SignatureUtils.signRequest}
+ * (keccak256 pre-hash, then `personal_sign`), while a smart-contract-account (ERC-1271)
+ * implementation signs the raw message so the node's `hashMessage(message)` check matches.
+ *
+ * This is the only variant that works for smart accounts, which cannot be an ethers `Signer`
+ * (no private key to expose) and whose ERC-1271 signatures are not recoverable to `address` —
+ * hence the address must be carried explicitly.
+ */
+export interface SignatureFunction {
+  /** The consumer / smart-account address the produced signatures authenticate as. */
+  address: string
+  /** Signs the raw ocean.js request message; see {@link SignatureFunction} for hashing rules. */
+  signMessage: (message: string) => Promise<string>
+  /**
+   * Must NOT be present. The runtime guard (`isSignatureFunction`) discriminates this shape from an
+   * ethers `Signer` by the ABSENCE of a `getAddress` method, so the static type forbids one too —
+   * keeping the type and the runtime check in lock-step. A real ethers `Signer` (which has
+   * `getAddress()`) is therefore not assignable here and is routed to the keccak-pre-hashing path.
+   */
+  getAddress?: never
+}
+
 export type SignerOrAuthTokenOrSignature = string | Signer | CompleteSignature
+
+/**
+ * {@link SignerOrAuthTokenOrSignature} plus {@link SignatureFunction}. Used by every
+ * authenticated command / data method so smart accounts (ERC-1271) have a usable path.
+ */
+export type SignerOrAuthTokenOrSignatureOrSignatureFunction =
+  SignerOrAuthTokenOrSignature | SignatureFunction
+
+/**
+ * Credentials that can MINT or INVALIDATE an auth token: an ethers `Signer` or a
+ * {@link SignatureFunction}. A JWT string (the token is the OUTPUT of minting) and a one-shot
+ * {@link CompleteSignature} are intentionally excluded — neither can produce the versioned,
+ * option-bearing create-auth-token message these methods build.
+ */
+export type SignerOrSignatureFunction = Signer | SignatureFunction
 
 // ──────────────────────────────────────────────────────────────────────────────────────────
 // Scoped auth tokens (companion node plan; ocean.js plan §4 / §9 / §10)
@@ -433,6 +476,15 @@ export interface AuthTokenOptions {
   scope?: string[]
   /** Absolute expiry, epoch-milliseconds integer. REQUIRED for every v2 token. */
   validUntil?: number
+  /**
+   * Chain id whose RPC the node should use to verify a smart-account (ERC-1271) signature.
+   * REQUIRED when minting a token with a {@link SignatureFunction} backed by a smart contract
+   * account: on the token path the node skips the ERC-1271 check entirely unless a chainId is
+   * pinned (it cannot know which chain the account lives on). Ignored for EOA signers, whose
+   * signature is verified by ECDSA recovery with no RPC. It is NOT part of the signed message —
+   * the node uses it only to select the RPC — so it does not affect the token's signature.
+   */
+  chainId?: number
   /**
    * Escape hatch for talking to pre-OJ-03 nodes: when true, skip the issuer identity challenge and
    * trust the status `id`. OFF by default; per-call only (never a global/env default). Reintroduces

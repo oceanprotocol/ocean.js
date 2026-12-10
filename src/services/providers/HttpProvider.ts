@@ -1,4 +1,4 @@
-import { Signer, isAddress } from 'ethers'
+import { isAddress } from 'ethers'
 import { LoggerInstance } from '../../utils/Logger.js'
 import { OceanNodeProviderError } from '../../utils/ProviderErrors.js'
 import { redactSensitiveFields, buildCollectFeesParams } from '../../utils/General.js'
@@ -43,7 +43,8 @@ import {
   ServiceStartParams,
   ServiceUserData,
   ServicePayment,
-  SignerOrAuthTokenOrSignature,
+  SignerOrAuthTokenOrSignatureOrSignatureFunction,
+  SignerOrSignatureFunction,
   CompleteSignature,
   EscrowEventRecord,
   EscrowEventsFilter,
@@ -57,7 +58,6 @@ import {
 import { PROTOCOL_COMMANDS, AuthTokenOptions } from '../../@types/Provider.js'
 import { type DDO, type ValidateMetadata } from '@oceanprotocol/ddo-js'
 import { eciesencrypt } from '../../utils/eciesencrypt.js'
-import { signRequest } from '../../utils/SignatureUtils.js'
 import { prepareAuthTokenRequest, normalizeAuthTokenArgs } from '../../utils/AuthToken.js'
 import {
   generateClientChallenge,
@@ -70,12 +70,13 @@ import {
   getSignature,
   getAuthorization,
   isAgentSignature,
-  assertAdminSigner
+  assertAdminSigner,
+  signAuthTokenMessage
 } from './BaseProvider.js'
 import { type P2PRequestBodyStream } from './P2pProvider.js'
 
 export class HttpProvider {
-  protected getAuthorization(s: SignerOrAuthTokenOrSignature) {
+  protected getAuthorization(s: SignerOrAuthTokenOrSignatureOrSignatureFunction) {
     return getAuthorization(s)
   }
 
@@ -95,7 +96,7 @@ export class HttpProvider {
 
   private async getSignedCommandParams(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     command: string,
     signal?: AbortSignal
   ): Promise<CompleteSignature> {
@@ -122,7 +123,15 @@ export class HttpProvider {
       this.throwIfAborted(signal)
       throw new Error('Could not resolve node peerId for signature.')
     }
-    const signature = await getSignature(signerOrAuthToken, nonce, command, issuerPeerId)
+    // Pass the already-resolved consumerAddress so the signed message and the submitted address
+    // cannot diverge if the credential's address is mutated during the awaits above.
+    const signature = await getSignature(
+      signerOrAuthToken,
+      nonce,
+      command,
+      issuerPeerId,
+      consumerAddress
+    )
     if (!signature) throw new Error(`Could not sign ${command} request.`)
     return { consumerAddress, nonce, signature }
   }
@@ -436,7 +445,7 @@ export class HttpProvider {
     data: any,
     chainId: number,
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     policyServer?: any,
     signal?: AbortSignal
   ): Promise<string> {
@@ -775,7 +784,7 @@ export class HttpProvider {
     fileIndex: number,
     transferTxId: string,
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     policyServer?: any,
     userCustomParameters?: UserCustomParameters,
     signal?: AbortSignal
@@ -826,7 +835,7 @@ export class HttpProvider {
    */
   public async computeStart(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     computeEnv: string,
     datasets: ComputeAsset[],
     algorithm: ComputeAlgorithm,
@@ -944,7 +953,7 @@ export class HttpProvider {
    */
   public async freeComputeStart(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     computeEnv: string,
     datasets: ComputeAsset[],
     algorithm: ComputeAlgorithm,
@@ -1040,7 +1049,7 @@ export class HttpProvider {
    */
   public async computeStreamableLogs(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     signal?: AbortSignal
   ): Promise<any> {
@@ -1097,7 +1106,7 @@ export class HttpProvider {
   public async computeStop(
     jobId: string,
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     agreementId?: string,
     signal?: AbortSignal
   ): Promise<ComputeJob | ComputeJob[]> {
@@ -1170,7 +1179,7 @@ export class HttpProvider {
    */
   public async computeStatus(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId?: string,
     agreementId?: string,
     signal?: AbortSignal,
@@ -1250,7 +1259,7 @@ export class HttpProvider {
    */
   public async getComputeResultUrl(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     index: number,
     signal?: AbortSignal
@@ -1283,7 +1292,7 @@ export class HttpProvider {
    */
   public async getComputeResult(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     index: number,
     offset: number = 0,
@@ -1313,7 +1322,7 @@ export class HttpProvider {
    * only a `signal`) now throws unless `validUntil` is supplied in `options`. Pass
    * `{ audience: 'any', validUntil }` to mint an unrestricted token (old behaviour).
    *
-   * @param {Signer} consumer consumer Signer wallet object
+   * @param {Signer | SignatureFunction} consumer consumer Signer or SignatureFunction (e.g. an ERC-1271 smart account)
    * @param {string} nodeUri The URI of the provider we want to query
    * @param {AuthTokenOptions} [options] audience / scope / validUntil / allowUnverifiedIssuer.
    *        For backward compatibility an AbortSignal may be passed here instead.
@@ -1321,14 +1330,17 @@ export class HttpProvider {
    * @return {Promise<string>}
    */
   public async generateAuthToken(
-    consumer: Signer,
+    consumer: SignerOrSignatureFunction,
     nodeUri: string,
     options?: AuthTokenOptions | AbortSignal,
     signal?: AbortSignal
   ): Promise<string> {
     // Backward compat: old call sites pass `(consumer, nodeUri, signal)`.
     const { opts, abortSignal } = normalizeAuthTokenArgs(options, signal)
-    const consumerAddress = await consumer.getAddress()
+    // Snapshot chainId before any await: the caller still holds `options`, and mutating its chainId
+    // while the signing callback is pending must not retarget the request to a different chain.
+    const chainId = opts?.chainId
+    const consumerAddress = await getConsumerAddress(consumer)
     const url = this.baseUrl(nodeUri) + '/api/services/auth/token'
     const nonce = (
       (await this.getNonce(nodeUri, consumerAddress, abortSignal)) + 1
@@ -1349,13 +1361,21 @@ export class HttpProvider {
       options: opts,
       maxTokenLifetime: status?.authTokenPolicy?.maxTokenLifetime
     })
-    // The consumer is always a Signer here, so sign the prepared message directly.
-    const signature = await signRequest(consumer, prepared.message)
+    // A Signer keccak-pre-hashes via signRequest; a SignatureFunction (e.g. an ERC-1271 smart
+    // account) signs the raw prepared message itself. signAuthTokenMessage dispatches on which.
+    const signature = await signAuthTokenMessage(consumer, prepared.message)
+
+    // chainId is NOT signed — the node uses it only to pick the RPC for the ERC-1271 check, which
+    // it skips on the token path when no chainId is pinned. Required for a smart-account signer.
+    const body =
+      chainId !== undefined
+        ? { ...prepared.body, signature, chainId }
+        : { ...prepared.body, signature }
 
     try {
       const response = await fetch(url, {
         method: 'POST',
-        body: JSON.stringify({ ...prepared.body, signature }),
+        body: JSON.stringify(body),
         headers: { 'Content-Type': 'application/json' },
         signal: abortSignal
       })
@@ -1375,19 +1395,20 @@ export class HttpProvider {
   }
 
   /** Invalidates an auth token
-   * @param {Signer} consumer consumer Signer wallet object
+   * @param {Signer | SignatureFunction} consumer consumer Signer or SignatureFunction (e.g. an ERC-1271 smart account)
    * @param {string} token The auth token to invalidate
    * @param {string} nodeUri The URI of the provider we want to query
    * @param {AbortSignal} signal abort signal
    * @return {Promise<{ success: boolean }>}
    */
   public async invalidateAuthToken(
-    consumer: Signer,
+    consumer: SignerOrSignatureFunction,
     token: string,
     nodeUri: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    chainId?: number
   ): Promise<{ success: boolean }> {
-    const consumerAddress = await consumer.getAddress()
+    const consumerAddress = await getConsumerAddress(consumer)
     const url = this.baseUrl(nodeUri) + '/api/services/auth/token/invalidate'
     const nonce = ((await this.getNonce(nodeUri, consumerAddress, signal)) + 1).toString()
 
@@ -1405,18 +1426,23 @@ export class HttpProvider {
       consumer,
       nonce,
       PROTOCOL_COMMANDS.INVALIDATE_AUTH_TOKEN,
-      issuerPeerId
+      issuerPeerId,
+      consumerAddress
     )
+
+    // chainId (unsigned) lets the node verify a smart-account ERC-1271 signature; omitted for EOAs.
+    const body: Record<string, any> = {
+      address: consumerAddress,
+      signature,
+      token,
+      nonce
+    }
+    if (chainId !== undefined) body.chainId = chainId
 
     try {
       const response = await fetch(url, {
         method: 'POST',
-        body: JSON.stringify({
-          address: consumerAddress,
-          signature,
-          token,
-          nonce
-        }),
+        body: JSON.stringify(body),
         headers: { 'Content-Type': 'application/json' },
         signal
       })
@@ -1523,13 +1549,13 @@ export class HttpProvider {
    * `consumerAddress + nonce + "PolicyServerInitialize"`. A signature is therefore scoped to
    * one endpoint and cannot be replayed against the other.
    * @param {string} nodeUri The provider URI.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken The consumer signer object, auth token or signature.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken The consumer signer object, auth token or signature.
    * @param {PolicyServerInitializeCommand} request The request to be sent to the Policy Server.
    * @param {AbortSignal} signal abort signal
    */
   public async initializePSVerification(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     request: PolicyServerInitializeCommand,
     signal?: AbortSignal
   ): Promise<any> {
@@ -1598,7 +1624,7 @@ export class HttpProvider {
    */
   public async downloadNodeLogs(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     startTime: string,
     endTime: string,
     maxLogs?: number,
@@ -1685,7 +1711,7 @@ export class HttpProvider {
    */
   private async sendAdminCommand(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     command: string,
     params: Record<string, any>,
     signal?: AbortSignal,
@@ -1751,7 +1777,7 @@ export class HttpProvider {
   /** Admin: stops the node process (mutating, signer only). The node exits about 2 seconds after replying. */
   public async stopNode(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<void> {
     await this.sendAdminCommand(
@@ -1766,7 +1792,7 @@ export class HttpProvider {
   /** Admin: stops a compute job of any owner. `jobId` is `<clusterHash>-<jobId>` (mutating, signer only). */
   public async adminStopJob(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     jobId: string,
     signal?: AbortSignal
   ): Promise<any> {
@@ -1782,7 +1808,7 @@ export class HttpProvider {
   /** Admin: reindexes one transaction (mutating, signer only). */
   public async reindexTx(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     chainId: number,
     txId: string,
     signal?: AbortSignal
@@ -1799,7 +1825,7 @@ export class HttpProvider {
   /** Admin: reindexes a chain, optionally from `block` (mutating, signer only). */
   public async reindexChain(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     chainId: number,
     block?: number,
     signal?: AbortSignal
@@ -1818,7 +1844,7 @@ export class HttpProvider {
   /** Admin: starts or stops the indexing thread, optionally for one chain (mutating, signer only). */
   public async handleIndexingThread(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     action: IndexingThreadAction,
     chainId?: number,
     signal?: AbortSignal
@@ -1837,7 +1863,7 @@ export class HttpProvider {
   /** Admin: transfers collected fees; omitting `tokenAmount` sweeps the balance (mutating, signer only). */
   public async collectFees(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     p: CollectFeesParams,
     signal?: AbortSignal
   ): Promise<CollectFeesResult> {
@@ -1853,7 +1879,7 @@ export class HttpProvider {
   /** Admin: fetches one log entry by id (read-only: accepts a signer or a scoped auth token). */
   public async getNodeLog(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     logId: string,
     signal?: AbortSignal
   ): Promise<NodeLogEntry> {
@@ -1870,7 +1896,7 @@ export class HttpProvider {
   /** Admin: fetches the node config (read-only: accepts a signer or a scoped auth token). */
   public async getNodeConfig(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<Record<string, any>> {
     return this.sendAdminCommand(
@@ -1886,7 +1912,7 @@ export class HttpProvider {
   /** Admin: shallow-merges `config` into the node config (mutating, signer only). */
   public async setNodeConfig(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     config: Record<string, any>,
     signal?: AbortSignal
   ): Promise<Record<string, any>> {
@@ -1912,14 +1938,14 @@ export class HttpProvider {
    * `address + nonce + 'setMaintenance'`; `enabled` is sent as a real JSON boolean, which
    * the node requires.
    * @param {string} nodeUri - The node URI.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken - Admin signer / auth token.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken - Admin signer / auth token.
    * @param {boolean} enabled - true to start draining, false to resume.
    * @param {AbortSignal} [signal] - An optional abort signal.
    * @returns {Promise<{ maintenance: boolean }>} The node's resulting maintenance state.
    */
   public async setMaintenance(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     enabled: boolean,
     signal?: AbortSignal
   ): Promise<{ maintenance: boolean }> {
@@ -2021,7 +2047,7 @@ export class HttpProvider {
   public async validateDdo(
     nodeUri: string,
     ddo: DDO,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     signal?: AbortSignal
   ): Promise<ValidateMetadata> {
     const {
@@ -2077,7 +2103,7 @@ export class HttpProvider {
 
   public async createPersistentStorageBucket(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     payload: PersistentStorageCreateBucketRequest,
     signal?: AbortSignal
   ): Promise<{
@@ -2113,7 +2139,7 @@ export class HttpProvider {
 
   public async getPersistentStorageBuckets(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     owner: string,
     signal?: AbortSignal
   ): Promise<PersistentStorageBucket[]> {
@@ -2140,7 +2166,7 @@ export class HttpProvider {
 
   public async listPersistentStorageFiles(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     signal?: AbortSignal
   ): Promise<PersistentStorageFileEntry[]> {
@@ -2170,7 +2196,7 @@ export class HttpProvider {
 
   public async getPersistentStorageFileObject(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     signal?: AbortSignal
@@ -2203,7 +2229,7 @@ export class HttpProvider {
   /**
    * Downloads a file stored in a persistent-storage bucket over HTTP.
    * @param {string} nodeUri The provider URI.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
    * @param {string} bucketId The bucket holding the file.
    * @param {string} fileName The name of the file to download.
    * @param {number} [offset=0] Byte offset to resume the download from. When greater than 0 a `Range: bytes=<offset>-` header is sent and the server must answer with `206 Partial Content` starting at that offset. Must be a non-negative safe integer.
@@ -2212,7 +2238,7 @@ export class HttpProvider {
    */
   public async downloadPersistentStorageFile(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     offset: number = 0,
@@ -2268,7 +2294,7 @@ export class HttpProvider {
 
   public async uploadPersistentStorageFile(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     content: P2PRequestBodyStream,
@@ -2352,7 +2378,7 @@ export class HttpProvider {
 
   public async deletePersistentStorageFile(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     fileName: string,
     signal?: AbortSignal
@@ -2385,7 +2411,7 @@ export class HttpProvider {
 
   public async updatePersistentStorageBucket(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
     label: string | null,
     signal?: AbortSignal
@@ -2467,14 +2493,14 @@ export class HttpProvider {
   /**
    * Starts an on-demand service container on a compute environment.
    * @param {string} nodeUri The provider URI.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken consumer signer / auth token.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken consumer signer / auth token.
    * @param {ServiceStartParams} params Service start parameters.
    * @param {AbortSignal} signal abort signal.
    * @return {Promise<ServiceJob[]>} The created service job (single-element array).
    */
   public async serviceStart(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     params: ServiceStartParams,
     signal?: AbortSignal
   ): Promise<ServiceJob[]> {
@@ -2514,7 +2540,7 @@ export class HttpProvider {
    */
   public async serviceStop(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     signal?: AbortSignal
   ): Promise<ServiceJob[]> {
@@ -2547,7 +2573,7 @@ export class HttpProvider {
    */
   public async serviceExtend(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     additionalDuration: number,
     payment: ServicePayment,
@@ -2602,7 +2628,7 @@ export class HttpProvider {
    */
   public async serviceRestart(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     params?: ServiceRestartParams,
     signal?: AbortSignal
@@ -2670,7 +2696,7 @@ export class HttpProvider {
    */
   public async getServiceStatus(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId?: string,
     signal?: AbortSignal,
     includeMetrics?: boolean
@@ -2708,7 +2734,7 @@ export class HttpProvider {
    */
   public async getServices(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     filters?: ServiceListFilters,
     signal?: AbortSignal
   ): Promise<ServiceJobListed[]> {
@@ -2740,7 +2766,7 @@ export class HttpProvider {
 
   public async serviceGetStreamableLogs(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     since?: string,
     signal?: AbortSignal
@@ -2779,7 +2805,7 @@ export class HttpProvider {
    * Downloads a service's /data/outputs as a zip over HTTP — for a service started without an
    * output bucket. Owner-only.
    * @param {string} nodeUri The provider URI.
-   * @param {SignerOrAuthTokenOrSignature} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
+   * @param {SignerOrAuthTokenOrSignatureOrSignatureFunction} signerOrAuthToken Signer, JWT auth token, or precomputed signature used to authenticate the request.
    * @param {string} serviceId The service.
    * @param {number | 'live'} index An `index` from the service's `outputArchives` (see getServiceStatus), or `'live'` for a zip of the running container's /data/outputs, built as it is read.
    * @param {number} [offset=0] Byte offset to resume an archive download from, sent as the `offset` query parameter (the node answers 200 with the bytes from there on). Must be a non-negative safe integer; not supported with `'live'`.
@@ -2788,7 +2814,7 @@ export class HttpProvider {
    */
   public async serviceGetResult(
     nodeUri: string,
-    signerOrAuthToken: SignerOrAuthTokenOrSignature,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     serviceId: string,
     index: number | 'live',
     offset: number = 0,
