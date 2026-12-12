@@ -579,9 +579,14 @@ export class BaseProvider {
   ): Promise<FindIndexingProvidersResult> {
     const { chainId, signal } = request
     const content = indexingCapabilityContent({ chainId })
-    const records = await this.p2pProvider.getProvidersForString(content, signal)
+    // The result form of the lookup, not the plain array: a DHT walk that breaks *before*
+    // yielding a single provider carries its failure here as `lookupError`, where an empty
+    // `records` array could not. That keeps a broken lookup ("couldn't reach the network")
+    // distinguishable from a genuine empty one ("no node indexes this chain") even at zero
+    // hits — which the `partial`/`error` fields of this method's result then surface.
+    const { records, error: lookupError } =
+      await this.p2pProvider.getProvidersForStringResult(content, signal)
 
-    const partialRecord = records.find((record) => record.partial)
     const providerIds = records.map((record) => record.id)
     const wantedChainId = String(chainId)
 
@@ -605,8 +610,24 @@ export class BaseProvider {
         // `status` is boundary data from an untrusted peer — tolerate a malformed shape
         // (non-array `indexer`, or null/garbage entries) by treating it as "no match" rather
         // than letting a `.find` on a non-array, or a field read on a null entry, throw out
-        // of this boundary and reject the whole search.
-        const entries = Array.isArray(status?.indexer) ? status.indexer : []
+        // of this boundary and reject the whole search. A malformed shape is logged (not
+        // silently swallowed) so it is diagnosable, while a well-formed status that simply
+        // does not list the chain is the normal, un-logged case.
+        const indexerList = status?.indexer
+        if (indexerList != null && !Array.isArray(indexerList)) {
+          LoggerInstance.debug(
+            `[findIndexingProviders] candidate ${record.id} returned a malformed status ` +
+              `(indexer is ${typeof indexerList}, not an array); skipping`
+          )
+          return undefined
+        }
+        const entries = Array.isArray(indexerList) ? indexerList : []
+        if (entries.some((entry) => entry == null || typeof entry.chainId !== 'string')) {
+          LoggerInstance.debug(
+            `[findIndexingProviders] candidate ${record.id} returned malformed indexer ` +
+              `entries; ignoring the invalid ones`
+          )
+        }
         const indexer = entries.find(
           // The node reports chain ids as strings in its status; the request is a number.
           (entry) => entry != null && entry.chainId === wantedChainId
@@ -652,7 +673,7 @@ export class BaseProvider {
     return {
       providers,
       providerIds,
-      ...(partialRecord ? { partial: true as const, error: partialRecord.error } : {})
+      ...(lookupError == null ? {} : { partial: true as const, error: lookupError })
     }
   }
 

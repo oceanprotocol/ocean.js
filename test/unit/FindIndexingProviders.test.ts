@@ -19,20 +19,20 @@ import type { NodeStatus, OceanNode } from '../../src/@types/index.js'
 describe('findIndexingProviders (stubbed provider lookups — no live fleet)', () => {
   let provider: BaseProvider
   let p2p: ReturnType<BaseProvider['getP2PProvider']>
-  let originalGetProvidersForString: typeof p2p.getProvidersForString
+  let originalGetProvidersForStringResult: typeof p2p.getProvidersForStringResult
   let originalGetNodeStatus: typeof p2p.getNodeStatus
 
   beforeEach(() => {
     provider = new BaseProvider()
     p2p = provider.getP2PProvider()
-    originalGetProvidersForString = p2p.getProvidersForString.bind(p2p)
+    originalGetProvidersForStringResult = p2p.getProvidersForStringResult.bind(p2p)
     originalGetNodeStatus = p2p.getNodeStatus.bind(p2p)
   })
 
   afterEach(() => {
     // The P2P provider backing every BaseProvider is a process-wide singleton, so the stubs
     // installed below must be undone after each test rather than left to leak into the next.
-    p2p.getProvidersForString = originalGetProvidersForString
+    p2p.getProvidersForStringResult = originalGetProvidersForStringResult
     p2p.getNodeStatus = originalGetNodeStatus
   })
 
@@ -42,8 +42,17 @@ describe('findIndexingProviders (stubbed provider lookups — no live fleet)', (
 
   /** Maps a content string to the provider ids that "announce" it on the DHT. */
   function stubAnnouncements(byContent: Record<string, P2pProviderRecord[]>): void {
-    p2p.getProvidersForString = (async (content: string) =>
-      byContent[content] ?? []) as typeof p2p.getProvidersForString
+    p2p.getProvidersForStringResult = (async (content: string) => ({
+      records: byContent[content] ?? []
+    })) as typeof p2p.getProvidersForStringResult
+  }
+
+  /** Stubs a lookup that broke (optionally after finding some records). */
+  function stubLookupFailure(records: P2pProviderRecord[], error: string): void {
+    p2p.getProvidersForStringResult = (async () => ({
+      records,
+      error
+    })) as typeof p2p.getProvidersForStringResult
   }
 
   /**
@@ -178,11 +187,8 @@ describe('findIndexingProviders (stubbed provider lookups — no live fleet)', (
     expect(result.partial).to.equal(undefined)
   })
 
-  it('surfaces a partial/early-terminated DHT lookup', async () => {
-    const content = indexingCapabilityContent({ chainId: 137 })
-    stubAnnouncements({
-      [content]: [{ ...fakeRecord('nodeA'), partial: true, error: 'DHT walk timed out' }]
-    })
+  it('surfaces a partial/early-terminated DHT lookup that still found hits', async () => {
+    stubLookupFailure([fakeRecord('nodeA')], 'DHT walk timed out')
     stubStatus({ nodeA: [137] })
 
     const result = await provider.findIndexingProviders({ chainId: 137 })
@@ -191,6 +197,21 @@ describe('findIndexingProviders (stubbed provider lookups — no live fleet)', (
     expect(result.error).to.equal('DHT walk timed out')
     // A partial walk's hits are still real and still confirmed.
     expect(result.providers.map((p) => p.node.nodeId)).to.deep.equal(['nodeA'])
+  })
+
+  it('surfaces a lookup failure even when it broke before finding any provider', async () => {
+    // The whole point of the lookup-result form: a walk that fails at zero hits must still be
+    // distinguishable from a genuinely empty result, so a transient network error is never
+    // mistaken for "no node indexes this chain".
+    stubLookupFailure([], 'no DHT peers available')
+    stubStatus({})
+
+    const result = await provider.findIndexingProviders({ chainId: 137 })
+
+    expect(result.providers).to.deep.equal([])
+    expect(result.providerIds).to.deep.equal([])
+    expect(result.partial).to.equal(true)
+    expect(result.error).to.equal('no DHT peers available')
   })
 
   it('refuses to build a lookup for an invalid chain id', async () => {
