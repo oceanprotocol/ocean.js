@@ -15,6 +15,9 @@ import {
   FindComputeProvidersResult,
   ComputeProviderMatch,
   ComputeSearchDimensionResult,
+  FindIndexingProvidersRequest,
+  FindIndexingProvidersResult,
+  IndexingProviderMatch,
   ProviderInitialize,
   ProviderComputeInitializeResults,
   UserCustomParameters,
@@ -97,6 +100,7 @@ import {
   type P2pProviderRecord
 } from './P2pProvider.js'
 import { c2dBucketFor, c2dCapabilityContent } from '../../utils/C2dCapability.js'
+import { indexingCapabilityContent } from '../../utils/IndexingCapability.js'
 
 export {
   OCEAN_P2P_PROTOCOL,
@@ -545,6 +549,132 @@ export class BaseProvider {
     }
 
     return { providers, dimensions }
+  }
+
+  /**
+   * Finds nodes that index a given chain — a caller passes an ordinary chain id and gets typed
+   * nodes back, never building a lookup string or seeing a content id. It is the client half of
+   * ocean-node's "advertise indexing capability over the DHT": a node that is actively indexing
+   * chain X `provide`s a content id derived from `{"indexing":{"chainId":X}}`, and this method
+   * computes the same content id and asks the DHT who provides it.
+   *
+   * `node` selects the transport the same way every other method on this class does. Indexing
+   * discovery is a DHT lookup, so it must identify the P2P network — a peer id, a multiaddr, or
+   * a {@link NodeP2P} — rather than a plain HTTP provider URL; there is no HTTP equivalent for
+   * it.
+   *
+   * A DHT announcement is only a prefilter, never proof, record can be stale. Every
+   * candidate is therefore confirmed here against its live status before it is returned — and
+   * crucially via *detailed* status, because the per-chain `indexer[]` list that carries the
+   * confirmation is populated by detailed status only (basic status returns `[]`). A candidate
+   * that cannot be reached, or whose status does not list the chain, is dropped rather than
+   * returned.
+   *
+   * Never throws for "nothing found". A fleet where no node indexes the requested chain simply
+   * yields no providers, and `providerIds` still reports who announced it (if anyone), so an
+   * empty result is never a mystery.
+   */
+  public async findIndexingProviders(
+    request: FindIndexingProvidersRequest
+  ): Promise<FindIndexingProvidersResult> {
+    const { chainId, signal } = request
+    const content = indexingCapabilityContent({ chainId })
+    // The result form of the lookup, not the plain array: a DHT walk that breaks *before*
+    // yielding a single provider carries its failure here as `lookupError`, where an empty
+    // `records` array could not. That keeps a broken lookup ("couldn't reach the network")
+    // distinguishable from a genuine empty one ("no node indexes this chain") even at zero
+    // hits — which the `partial`/`error` fields of this method's result then surface.
+    const { records, error: lookupError } =
+      await this.p2pProvider.getProvidersForStringResult(content, signal)
+
+    const providerIds = records.map((record) => record.id)
+    const wantedChainId = String(chainId)
+
+    // Confirm one announcer against its live detailed status, returning the match or
+    // `undefined`. Everything that touches an announcer's data lives inside this boundary: a
+    // single unreachable, slow, or malformed node must never fail the whole search, only drop
+    // itself.
+    const confirmCandidate = async (
+      record: P2pProviderRecord
+    ): Promise<IndexingProviderMatch | undefined> => {
+      if (signal?.aborted) return undefined
+      const candidateNode: NodeP2P = {
+        nodeId: record.id,
+        multiaddress: record.multiaddrs
+      }
+      try {
+        // Detailed status (3rd positional arg `true`): the per-chain `indexer[]` list that
+        // confirms the announcement is populated only by detailed status; basic status
+        // returns `[]`, which would silently drop every candidate.
+        const status = await this.getNodeStatus(candidateNode, signal, true)
+        // `status` is boundary data from an untrusted peer — tolerate a malformed shape
+        // (non-array `indexer`, or null/garbage entries) by treating it as "no match" rather
+        // than letting a `.find` on a non-array, or a field read on a null entry, throw out
+        // of this boundary and reject the whole search. A malformed shape is logged (not
+        // silently swallowed) so it is diagnosable, while a well-formed status that simply
+        // does not list the chain is the normal, un-logged case.
+        const indexerList = status?.indexer
+        if (indexerList != null && !Array.isArray(indexerList)) {
+          LoggerInstance.debug(
+            `[findIndexingProviders] candidate ${record.id} returned a malformed status ` +
+              `(indexer is ${typeof indexerList}, not an array); skipping`
+          )
+          return undefined
+        }
+        const entries = Array.isArray(indexerList) ? indexerList : []
+        if (entries.some((entry) => entry == null || typeof entry.chainId !== 'string')) {
+          LoggerInstance.debug(
+            `[findIndexingProviders] candidate ${record.id} returned malformed indexer ` +
+              `entries; ignoring the invalid ones`
+          )
+        }
+        const indexer = entries.find(
+          // The node reports chain ids as strings in its status; the request is a number.
+          (entry) => entry != null && entry.chainId === wantedChainId
+        )
+        if (indexer) return { node: candidateNode, indexer }
+      } catch (err: any) {
+        // An announcement that cannot be confirmed is not a match. It is dropped rather than
+        // reported, and the reason is logged rather than swallowed.
+        LoggerInstance.debug(
+          `[findIndexingProviders] could not confirm candidate ${record.id}: ${
+            err?.message ?? err
+          }`
+        )
+      }
+      return undefined
+    }
+
+    // Confirm candidates concurrently but with a bounded fan-out. A chain can be announced by
+    // many nodes, and a stale record (ocean-node #1658) points at a dead node that only fails
+    // after a full timeout — confirming all at once would hold that many simultaneous hanging
+    // dials open from this libp2p node, while confirming strictly one-at-a-time would make the
+    // total wait the sum of every (possibly timing-out) status call. A small cap is the middle
+    // ground. Results are written back by index so the returned order matches `records`.
+    const CONFIRM_CONCURRENCY = 6
+    const matches: Array<IndexingProviderMatch | undefined> = new Array(records.length)
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = cursor++
+        if (index >= records.length || signal?.aborted) return
+        matches[index] = await confirmCandidate(records[index])
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(CONFIRM_CONCURRENCY, records.length) }, () =>
+        worker()
+      )
+    )
+    const providers = matches.filter(
+      (match): match is IndexingProviderMatch => match !== undefined
+    )
+
+    return {
+      providers,
+      providerIds,
+      ...(lookupError == null ? {} : { partial: true as const, error: lookupError })
+    }
   }
 
   public async initialize(
