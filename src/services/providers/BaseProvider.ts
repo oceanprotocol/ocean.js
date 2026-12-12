@@ -583,21 +583,35 @@ export class BaseProvider {
 
     const partialRecord = records.find((record) => record.partial)
     const providerIds = records.map((record) => record.id)
+    const wantedChainId = String(chainId)
 
-    const providers: IndexingProviderMatch[] = []
-    for (const record of records) {
-      if (signal?.aborted) break
+    // Confirm one announcer against its live detailed status, returning the match or
+    // `undefined`. Everything that touches an announcer's data lives inside this boundary: a
+    // single unreachable, slow, or malformed node must never fail the whole search, only drop
+    // itself.
+    const confirmCandidate = async (
+      record: P2pProviderRecord
+    ): Promise<IndexingProviderMatch | undefined> => {
+      if (signal?.aborted) return undefined
       const candidateNode: NodeP2P = {
         nodeId: record.id,
         multiaddress: record.multiaddrs
       }
-
-      let status: NodeStatus
       try {
         // Detailed status (3rd positional arg `true`): the per-chain `indexer[]` list that
         // confirms the announcement is populated only by detailed status; basic status
         // returns `[]`, which would silently drop every candidate.
-        status = await this.getNodeStatus(candidateNode, signal, true)
+        const status = await this.getNodeStatus(candidateNode, signal, true)
+        // `status` is boundary data from an untrusted peer — tolerate a malformed shape
+        // (non-array `indexer`, or null/garbage entries) by treating it as "no match" rather
+        // than letting a `.find` on a non-array, or a field read on a null entry, throw out
+        // of this boundary and reject the whole search.
+        const entries = Array.isArray(status?.indexer) ? status.indexer : []
+        const indexer = entries.find(
+          // The node reports chain ids as strings in its status; the request is a number.
+          (entry) => entry != null && entry.chainId === wantedChainId
+        )
+        if (indexer) return { node: candidateNode, indexer }
       } catch (err: any) {
         // An announcement that cannot be confirmed is not a match. It is dropped rather than
         // reported, and the reason is logged rather than swallowed.
@@ -606,13 +620,34 @@ export class BaseProvider {
             err?.message ?? err
           }`
         )
-        continue
       }
-
-      // The node reports chain ids as strings in its status; the request is a number.
-      const indexer = status.indexer?.find((entry) => entry.chainId === String(chainId))
-      if (indexer) providers.push({ node: candidateNode, indexer })
+      return undefined
     }
+
+    // Confirm candidates concurrently but with a bounded fan-out. A chain can be announced by
+    // many nodes, and a stale record (ocean-node #1658) points at a dead node that only fails
+    // after a full timeout — confirming all at once would hold that many simultaneous hanging
+    // dials open from this libp2p node, while confirming strictly one-at-a-time would make the
+    // total wait the sum of every (possibly timing-out) status call. A small cap is the middle
+    // ground. Results are written back by index so the returned order matches `records`.
+    const CONFIRM_CONCURRENCY = 6
+    const matches: Array<IndexingProviderMatch | undefined> = new Array(records.length)
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = cursor++
+        if (index >= records.length || signal?.aborted) return
+        matches[index] = await confirmCandidate(records[index])
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(CONFIRM_CONCURRENCY, records.length) }, () =>
+        worker()
+      )
+    )
+    const providers = matches.filter(
+      (match): match is IndexingProviderMatch => match !== undefined
+    )
 
     return {
       providers,

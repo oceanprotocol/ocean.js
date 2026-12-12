@@ -80,6 +80,34 @@ describe('findIndexingProviders (stubbed provider lookups — no live fleet)', (
     expect(result.providers[0].indexer).to.include({ chainId: '137', block: '1000' })
   })
 
+  it('preserves announcer order in the result even when confirmed concurrently', async () => {
+    // Confirmation runs with bounded concurrency, so the returned providers must still follow
+    // the DHT record order rather than status-response arrival order. nodeSlow resolves last
+    // but must still appear first.
+    const content = indexingCapabilityContent({ chainId: 137 })
+    stubAnnouncements({
+      [content]: [fakeRecord('nodeSlow'), fakeRecord('nodeMid'), fakeRecord('nodeFast')]
+    })
+    const delays: Record<string, number> = { nodeSlow: 15, nodeMid: 8, nodeFast: 0 }
+    p2p.getNodeStatus = (async (nodeUri: OceanNode) => {
+      const id =
+        typeof nodeUri === 'string' ? nodeUri : (nodeUri as { nodeId?: string }).nodeId
+      await new Promise((resolve) => setTimeout(resolve, (id && delays[id]) || 0))
+      return {
+        id,
+        indexer: [{ chainId: '137', network: 'test', block: '1000' }]
+      } as unknown as NodeStatus
+    }) as typeof p2p.getNodeStatus
+
+    const result = await provider.findIndexingProviders({ chainId: 137 })
+
+    expect(result.providers.map((p) => p.node.nodeId)).to.deep.equal([
+      'nodeSlow',
+      'nodeMid',
+      'nodeFast'
+    ])
+  })
+
   it('drops a stale announcement whose status no longer lists the chain', async () => {
     // nodeStale still has a DHT provider record for chain 137 (never revoked) but its status
     // no longer reports it — exactly the stale case the confirmation step exists to catch.
@@ -104,6 +132,39 @@ describe('findIndexingProviders (stubbed provider lookups — no live fleet)', (
 
     expect(result.providerIds).to.deep.equal(['nodeA', 'nodeDown'])
     expect(result.providers.map((p) => p.node.nodeId)).to.deep.equal(['nodeA'])
+  })
+
+  it('drops an announcer with a malformed status without failing the whole search', async () => {
+    // A buggy/hostile node whose status.indexer is not the expected array (here an object,
+    // and separately a null entry) must not take down an otherwise-valid search: it drops
+    // itself, and the well-formed announcer still comes back.
+    const content = indexingCapabilityContent({ chainId: 137 })
+    stubAnnouncements({
+      [content]: [
+        fakeRecord('nodeGood'),
+        fakeRecord('nodeBadShape'),
+        fakeRecord('nodeNull')
+      ]
+    })
+    p2p.getNodeStatus = (async (nodeUri: OceanNode) => {
+      const id =
+        typeof nodeUri === 'string' ? nodeUri : (nodeUri as { nodeId?: string }).nodeId
+      if (id === 'nodeGood') {
+        return {
+          id,
+          indexer: [{ chainId: '137', network: 'test', block: '1000' }]
+        } as unknown as NodeStatus
+      }
+      if (id === 'nodeBadShape') {
+        return { id, indexer: {} } as unknown as NodeStatus // not an array
+      }
+      return { id, indexer: [null] } as unknown as NodeStatus // null entry
+    }) as typeof p2p.getNodeStatus
+
+    const result = await provider.findIndexingProviders({ chainId: 137 })
+
+    expect(result.providerIds).to.deep.equal(['nodeGood', 'nodeBadShape', 'nodeNull'])
+    expect(result.providers.map((p) => p.node.nodeId)).to.deep.equal(['nodeGood'])
   })
 
   it('returns an empty, typed result rather than throwing when no node announces the chain', async () => {
@@ -133,11 +194,16 @@ describe('findIndexingProviders (stubbed provider lookups — no live fleet)', (
   })
 
   it('refuses to build a lookup for an invalid chain id', async () => {
+    // Capture only the operation's own rejection — asserting inside the catch would let the
+    // test pass even if the call resolved, because `expect.fail`'s own message contains
+    // "chainId" and would satisfy the match below.
+    let error: Error | undefined
     try {
       await provider.findIndexingProviders({ chainId: 0 })
-      expect.fail('expected findIndexingProviders to reject chainId 0')
     } catch (err: any) {
-      expect(err.message).to.match(/chainId/)
+      error = err
     }
+    expect(error, 'expected findIndexingProviders to reject chainId 0').to.be.an('error')
+    expect(error!.message).to.match(/chainId/)
   })
 })
