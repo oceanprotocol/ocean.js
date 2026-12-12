@@ -15,6 +15,9 @@ import {
   FindComputeProvidersResult,
   ComputeProviderMatch,
   ComputeSearchDimensionResult,
+  FindIndexingProvidersRequest,
+  FindIndexingProvidersResult,
+  IndexingProviderMatch,
   ProviderInitialize,
   ProviderComputeInitializeResults,
   UserCustomParameters,
@@ -97,6 +100,7 @@ import {
   type P2pProviderRecord
 } from './P2pProvider.js'
 import { c2dBucketFor, c2dCapabilityContent } from '../../utils/C2dCapability.js'
+import { indexingCapabilityContent } from '../../utils/IndexingCapability.js'
 
 export {
   OCEAN_P2P_PROTOCOL,
@@ -545,6 +549,76 @@ export class BaseProvider {
     }
 
     return { providers, dimensions }
+  }
+
+  /**
+   * Finds nodes that index a given chain — a caller passes an ordinary chain id and gets typed
+   * nodes back, never building a lookup string or seeing a content id. It is the client half of
+   * ocean-node's "advertise indexing capability over the DHT": a node that is actively indexing
+   * chain X `provide`s a content id derived from `{"indexing":{"chainId":X}}`, and this method
+   * computes the same content id and asks the DHT who provides it.
+   *
+   * `node` selects the transport the same way every other method on this class does. Indexing
+   * discovery is a DHT lookup, so it must identify the P2P network — a peer id, a multiaddr, or
+   * a {@link NodeP2P} — rather than a plain HTTP provider URL; there is no HTTP equivalent for
+   * it.
+   *
+   * A DHT announcement is only a prefilter, never proof, record can be stale. Every
+   * candidate is therefore confirmed here against its live status before it is returned — and
+   * crucially via *detailed* status, because the per-chain `indexer[]` list that carries the
+   * confirmation is populated by detailed status only (basic status returns `[]`). A candidate
+   * that cannot be reached, or whose status does not list the chain, is dropped rather than
+   * returned.
+   *
+   * Never throws for "nothing found". A fleet where no node indexes the requested chain simply
+   * yields no providers, and `providerIds` still reports who announced it (if anyone), so an
+   * empty result is never a mystery.
+   */
+  public async findIndexingProviders(
+    request: FindIndexingProvidersRequest
+  ): Promise<FindIndexingProvidersResult> {
+    const { chainId, signal } = request
+    const content = indexingCapabilityContent({ chainId })
+    const records = await this.p2pProvider.getProvidersForString(content, signal)
+
+    const partialRecord = records.find((record) => record.partial)
+    const providerIds = records.map((record) => record.id)
+
+    const providers: IndexingProviderMatch[] = []
+    for (const record of records) {
+      if (signal?.aborted) break
+      const candidateNode: NodeP2P = {
+        nodeId: record.id,
+        multiaddress: record.multiaddrs
+      }
+
+      let status: NodeStatus
+      try {
+        // Detailed status (3rd positional arg `true`): the per-chain `indexer[]` list that
+        // confirms the announcement is populated only by detailed status; basic status
+        // returns `[]`, which would silently drop every candidate.
+        status = await this.getNodeStatus(candidateNode, signal, true)
+      } catch (err: any) {
+        // An announcement that cannot be confirmed is not a match. It is dropped rather than
+        // reported, and the reason is logged rather than swallowed.
+        LoggerInstance.debug(
+          `[findIndexingProviders] could not confirm candidate ${record.id}: ${
+            err?.message ?? err
+          }`
+        )
+        continue
+      }
+
+      // The node reports chain ids as strings in its status; the request is a number.
+      const indexer = status.indexer?.find((entry) => entry.chainId === String(chainId))
+      if (indexer) providers.push({ node: candidateNode, indexer })
+    }
+
+    return {
+      providers,
+      providerIds,
+      ...(partialRecord ? { partial: true as const, error: partialRecord.error } : {})
+    }
   }
 
   public async initialize(

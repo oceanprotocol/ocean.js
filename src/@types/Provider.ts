@@ -74,6 +74,47 @@ export interface NodeStatusIndexer {
   block: string
 }
 
+/**
+ * A typed request to `BaseProvider.findIndexingProviders`. Built from an ordinary chain id —
+ * never a hand-built JSON string, never a content id.
+ */
+export interface FindIndexingProvidersRequest {
+  /** The EVM chain id to find indexing nodes for. A positive safe integer. */
+  chainId: number
+  signal?: AbortSignal
+}
+
+/**
+ * A node that announced on the DHT that it indexes the requested chain *and* whose live
+ * (detailed) status confirms it — the announcement alone is only a prefilter, because a DHT
+ * provider record can outlive the node's indexing of that chain (ocean-node #1658). `node` is
+ * directly usable as the `node` argument to other typed calls on this SDK's provider client
+ * (e.g. `resolveDdo`, `queryAssets`, `getNodeStatus`). `indexer` is the confirming per-chain
+ * entry from the node's status (last-indexed block included).
+ */
+export interface IndexingProviderMatch {
+  node: NodeP2P
+  indexer: NodeStatusIndexer
+}
+
+/**
+ * Result of `BaseProvider.findIndexingProviders`. Always a typed value, even when nothing
+ * matched — "nothing found" is a normal outcome here, never a thrown error.
+ */
+export interface FindIndexingProvidersResult {
+  /** Nodes that announced the chain *and* confirmed it via their detailed status. */
+  providers: IndexingProviderMatch[]
+  /**
+   * Every peer id that announced the chain on the DHT, before confirmation — so an empty
+   * `providers` is never a mystery (announced-but-unconfirmed vs nothing announced at all).
+   */
+  providerIds: string[]
+  /** Set when the DHT lookup ended early; `providerIds` is still real, just possibly incomplete. */
+  partial?: true
+  /** Present alongside `partial`, describing why the lookup ended early. */
+  error?: string
+}
+
 export interface NodeStatusMaintenance {
   enabled: boolean
   /** Detailed status only: compute jobs still running while draining. */
