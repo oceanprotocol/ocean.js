@@ -594,10 +594,17 @@ export class BaseProvider {
     // `undefined`. Everything that touches an announcer's data lives inside this boundary: a
     // single unreachable, slow, or malformed node must never fail the whole search, only drop
     // itself.
+    // Set the moment cancellation actually skips or cuts short a confirmation — never derived
+    // from the signal's final state, so an abort that lands after all confirmations have
+    // settled (or on a lookup with nothing to confirm) does not mislabel a complete result.
+    let confirmationInterrupted = false
     const confirmCandidate = async (
       record: P2pProviderRecord
     ): Promise<IndexingProviderMatch | undefined> => {
-      if (signal?.aborted) return undefined
+      if (signal?.aborted) {
+        confirmationInterrupted = true
+        return undefined
+      }
       const candidateNode: NodeP2P = {
         nodeId: record.id,
         multiaddress: record.multiaddrs
@@ -635,7 +642,10 @@ export class BaseProvider {
         if (indexer) return { node: candidateNode, indexer }
       } catch (err: any) {
         // An announcement that cannot be confirmed is not a match. It is dropped rather than
-        // reported, and the reason is logged rather than swallowed.
+        // reported, and the reason is logged rather than swallowed. If the failure is this
+        // confirmation being cancelled mid-flight, that is a genuine interruption, not an
+        // unreachable node — record it so the result is flagged partial.
+        if (signal?.aborted) confirmationInterrupted = true
         LoggerInstance.debug(
           `[findIndexingProviders] could not confirm candidate ${record.id}: ${
             err?.message ?? err
@@ -657,7 +667,12 @@ export class BaseProvider {
     const worker = async (): Promise<void> => {
       for (;;) {
         const index = cursor++
-        if (index >= records.length || signal?.aborted) return
+        if (index >= records.length) return
+        // A candidate was waiting but cancellation stops us confirming it: a real skip.
+        if (signal?.aborted) {
+          confirmationInterrupted = true
+          return
+        }
         matches[index] = await confirmCandidate(records[index])
       }
     }
@@ -671,13 +686,17 @@ export class BaseProvider {
     )
 
     // Two different things can cut this short. A broken DHT walk carries its failure as
-    // `lookupError` (see above). But the confirmation phase can also end early: an aborted
-    // signal makes the workers stop and `confirmCandidate` bail, so `providers` is then a
-    // truncated subset of what a full run would have confirmed — just as partial as a broken
-    // walk, and silent without this. `lookupError` is the more specific cause, so it wins.
+    // `lookupError` (see above). The confirmation phase can also end early: if cancellation
+    // skipped or interrupted a confirmation, `providers` is a truncated subset of what a full
+    // run would have confirmed — just as partial as a broken walk, and silent without this. We
+    // key off work actually missed (`confirmationInterrupted`), not the signal's final state,
+    // so a result that finished before an abort landed is not mislabelled. `lookupError` is
+    // the more specific cause, so it wins.
     const partialError =
       lookupError ??
-      (signal?.aborted ? 'confirmation aborted before all candidates were checked' : null)
+      (confirmationInterrupted
+        ? 'confirmation aborted before all candidates were checked'
+        : null)
 
     return {
       providers,
