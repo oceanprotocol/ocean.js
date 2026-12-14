@@ -109,9 +109,13 @@ export interface FindIndexingProvidersResult {
    * `providers` is never a mystery (announced-but-unconfirmed vs nothing announced at all).
    */
   providerIds: string[]
-  /** Set when the DHT lookup ended early; `providerIds` is still real, just possibly incomplete. */
+  /**
+   * Set when the result is not the full story: the DHT walk ended early, or the signal was
+   * aborted before every announced candidate could be confirmed. `providerIds` is always the
+   * real announcer list; `providers` (the confirmed subset) may be truncated.
+   */
   partial?: true
-  /** Present alongside `partial`, describing why the lookup ended early. */
+  /** Present alongside `partial`, describing why the result is incomplete. */
   error?: string
 }
 

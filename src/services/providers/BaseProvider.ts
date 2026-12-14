@@ -670,10 +670,19 @@ export class BaseProvider {
       (match): match is IndexingProviderMatch => match !== undefined
     )
 
+    // Two different things can cut this short. A broken DHT walk carries its failure as
+    // `lookupError` (see above). But the confirmation phase can also end early: an aborted
+    // signal makes the workers stop and `confirmCandidate` bail, so `providers` is then a
+    // truncated subset of what a full run would have confirmed — just as partial as a broken
+    // walk, and silent without this. `lookupError` is the more specific cause, so it wins.
+    const partialError =
+      lookupError ??
+      (signal?.aborted ? 'confirmation aborted before all candidates were checked' : null)
+
     return {
       providers,
       providerIds,
-      ...(lookupError == null ? {} : { partial: true as const, error: lookupError })
+      ...(partialError == null ? {} : { partial: true as const, error: partialError })
     }
   }
 
