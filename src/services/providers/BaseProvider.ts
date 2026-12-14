@@ -558,10 +558,9 @@ export class BaseProvider {
    * chain X `provide`s a content id derived from `{"indexing":{"chainId":X}}`, and this method
    * computes the same content id and asks the DHT who provides it.
    *
-   * `node` selects the transport the same way every other method on this class does. Indexing
-   * discovery is a DHT lookup, so it must identify the P2P network — a peer id, a multiaddr, or
-   * a {@link NodeP2P} — rather than a plain HTTP provider URL; there is no HTTP equivalent for
-   * it.
+   * Unlike most methods on this class, this one takes no node/transport argument: indexing
+   * discovery is a DHT lookup with no HTTP equivalent, so it always runs over the shared P2P
+   * transport (`this.p2pProvider`). The caller passes only the `request`.
    *
    * A DHT announcement is only a prefilter, never proof, record can be stale. Every
    * candidate is therefore confirmed here against its live status before it is returned — and

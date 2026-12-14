@@ -2421,11 +2421,17 @@ export class P2pProvider {
           // budget gone the untyped code returned that reply to the caller rather than
           // raising. Kept, so a consumer reading `.error` off the result still can — except
           // for an admin command that opted in (see `raiseDialFailureAsError`), which must
-          // surface the typed dial failure instead of a false success.
+          // surface the typed dial failure instead of a false success. Cancellation is also
+          // excepted: a caller that aborted wants the cancellation propagated, not a
+          // (possibly error-shaped) `peerResponse.value` returned as a normal result — that
+          // false success would, e.g., silently drop a candidate in `findIndexingProviders`
+          // without flagging the result partial. An exhausted budget (last attempt / timeout
+          // cap) still rescues the reply.
           if (
             err instanceof P2pError &&
             err.peerResponse != null &&
-            !raiseDialFailureAsError
+            !raiseDialFailureAsError &&
+            signal?.aborted !== true
           ) {
             return err.peerResponse.value
           }
