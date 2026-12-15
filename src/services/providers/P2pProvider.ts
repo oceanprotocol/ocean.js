@@ -813,6 +813,20 @@ export interface P2pProviderRecord {
   error?: string
 }
 
+/**
+ * The full outcome of a provider lookup, as returned by
+ * {@link P2pProvider.getProvidersForStringResult}. Unlike the per-record `partial` flag on
+ * {@link P2pProviderRecord} — which can only travel on a record that exists — `error` here is
+ * carried at the lookup level, so a walk that broke *before finding anything* is still
+ * distinguishable from a walk that genuinely found no providers (the former sets `error`, the
+ * latter leaves it unset with an empty `records`).
+ */
+export interface P2pProvidersLookup {
+  records: P2pProviderRecord[]
+  /** Set when the DHT walk ended early (failed, aborted, or timed out), even with zero hits. */
+  error?: string
+}
+
 export interface P2PConfig {
   /**
    * Bootstrap peer multiaddrs for DHT peer discovery.
@@ -1695,11 +1709,37 @@ export class P2pProvider {
    * are returned rather than discarded. The failure is logged and every record from a
    * cut-short walk is flagged `partial`, so an empty array with nothing logged means
    * "no providers" while an empty array with a logged error means "the lookup broke".
+   *
+   * That last distinction lives only in the log here, because a zero-hit failure has no
+   * record to carry `partial`/`error`. A caller that must tell the two apart programmatically
+   * should use {@link getProvidersForStringResult}, which returns the failure at the lookup
+   * level instead.
    */
   async getProvidersForString(
     input: string,
     signal?: AbortSignal
   ): Promise<P2pProviderRecord[]> {
+    const { records, error } = await this.getProvidersForStringResult(input, signal)
+    // Preserve this method's long-standing contract: a cut-short walk flags every record it
+    // did return as `partial`. The lookup-level error is only recoverable through the
+    // companion method below, which is what a caller uses when it also needs to know about a
+    // walk that broke with zero hits.
+    return error == null
+      ? records
+      : records.map((record) => ({ ...record, partial: true as const, error }))
+  }
+
+  /**
+   * Like {@link getProvidersForString}, but returns the lookup-level failure separately from
+   * the records (see {@link P2pProvidersLookup}). Use this when "the walk broke" must be
+   * distinguishable from "nothing was found" even when the walk broke before yielding a single
+   * provider — the plain array form cannot express that, because the error has no record to
+   * ride on.
+   */
+  async getProvidersForStringResult(
+    input: string,
+    signal?: AbortSignal
+  ): Promise<P2pProvidersLookup> {
     const node = await this.getOrCreateLibp2pNode()
     const cid = await this.cidFromRawString(input)
     const peersFound: Array<{ id: PeerId; multiaddrs: Multiaddr[] }> = []
@@ -1726,11 +1766,11 @@ export class P2pProvider {
           `${peersFound.length} provider(s): ${failure}`
       )
     }
-    return peersFound.map((peer) => ({
+    const records = peersFound.map((peer) => ({
       id: peer.id.toString(),
-      multiaddrs: peer.multiaddrs,
-      ...(failure == null ? {} : { partial: true as const, error: failure })
+      multiaddrs: peer.multiaddrs
     }))
+    return failure == null ? { records } : { records, error: failure }
   }
 
   /**
@@ -2381,11 +2421,17 @@ export class P2pProvider {
           // budget gone the untyped code returned that reply to the caller rather than
           // raising. Kept, so a consumer reading `.error` off the result still can — except
           // for an admin command that opted in (see `raiseDialFailureAsError`), which must
-          // surface the typed dial failure instead of a false success.
+          // surface the typed dial failure instead of a false success. Cancellation is also
+          // excepted: a caller that aborted wants the cancellation propagated, not a
+          // (possibly error-shaped) `peerResponse.value` returned as a normal result — that
+          // false success would, e.g., silently drop a candidate in `findIndexingProviders`
+          // without flagging the result partial. An exhausted budget (last attempt / timeout
+          // cap) still rescues the reply.
           if (
             err instanceof P2pError &&
             err.peerResponse != null &&
-            !raiseDialFailureAsError
+            !raiseDialFailureAsError &&
+            signal?.aborted !== true
           ) {
             return err.peerResponse.value
           }
