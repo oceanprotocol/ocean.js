@@ -3,6 +3,7 @@ import {
   ComputeResourceRequest,
   ContainerMetricsSnapshot
 } from './Compute.js'
+import { BucketMount } from './File.js'
 
 // Service-on-Demand client types. Mirror of ocean-node
 // `src/@types/C2D/ServiceOnDemand.ts` (the API surface a client interacts with).
@@ -260,6 +261,9 @@ export interface ServiceJob {
   metadata?: ComputeJobMetadata
   // Persistent-storage bucket bind-mounted at /data/outputs, when the service was started with one.
   outputBucketId?: string
+  // User-declared persistent-storage bucket mounts the service was started with (ocean-node #1679),
+  // each bind-mounted at /data/persistentStorage/<bucketId>/. Immutable across SERVICE_RESTART.
+  buckets?: BucketMount[]
   // Archives of /data/outputs, one per removed container — only for services without an
   // outputBucketId (their results are in the bucket). Owner-scoped: SERVICE_LIST strips them.
   outputArchives?: ServiceOutputArchive[]
@@ -379,6 +383,10 @@ export interface ServiceStartParams extends ServiceContainerSpec {
   duration: number // seconds; must fall within the env's minServiceDuration..maxServiceDuration (node enforces)
   payment: ServicePayment
   outputBucketId?: string // persistent-storage bucket bind-mounted at /data/outputs
+  // User-declared whole persistent-storage bucket mounts (ocean-node #1679), each bind-mounted
+  // (ro by default) at /data/persistentStorage/<bucketId>/. Set once at SERVICE_START and
+  // immutable thereafter (SERVICE_RESTART carries them over unchanged).
+  buckets?: BucketMount[]
   // Optional consumer-selected subsidy provider contract addresses (EIP-55). Forwarded to
   // the node, which resolves them tri-state (see ocean-node #1485): omitting the field uses
   // the node's configured providers, an empty array means no subsidy provider, and a

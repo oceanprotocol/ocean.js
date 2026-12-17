@@ -1,5 +1,5 @@
 import { MetadataAlgorithm, ConsumerParameter } from '@oceanprotocol/ddo-js'
-import { StorageObject, EncryptMethod } from './File.js'
+import { StorageObject, EncryptMethod, BucketMount } from './File.js'
 import { NodeP2P } from './Provider.js'
 export type ComputeResultType =
   'algorithmLog' | 'output' | 'configrationLog' | 'publishLog'
@@ -233,6 +233,9 @@ export interface ComputeJob {
   agreementId?: string
   expireTimestamp: number
   metadata?: ComputeJobMetadata
+  // User-declared persistent-storage bucket mounts the job was started with (ocean-node #1679),
+  // each bind-mounted at /data/persistentStorage/<bucketId>/.
+  buckets?: BucketMount[]
   terminationDetails?: {
     exitCode?: number
     OOMKilled?: boolean

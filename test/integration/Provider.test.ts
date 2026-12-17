@@ -317,7 +317,7 @@ describe('Provider persistent storage tests', function () {
       nodeUri,
       ownerSigner,
       created.bucketId,
-      'oceanjs-renamed'
+      { label: 'oceanjs-renamed' }
     )
     assert(renamed?.label === 'oceanjs-renamed', 'Rename did not return the new label')
 

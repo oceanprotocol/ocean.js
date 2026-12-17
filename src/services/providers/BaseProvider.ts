@@ -3,6 +3,7 @@ import { peerIdFromString } from '@libp2p/peer-id'
 import { multiaddr } from '@multiformats/multiaddr'
 import {
   StorageObject,
+  BucketMount,
   FileInfo,
   ComputeJob,
   ComputeOutput,
@@ -36,12 +37,16 @@ import {
   IndexingThreadAction,
   CollectFeesParams,
   CollectFeesResult,
-  PersistentStorageAccessList,
   PersistentStorageBucket,
   PersistentStorageCreateBucketRequest,
+  PersistentStorageCreateBucketResponse,
   PersistentStorageDeleteFileResponse,
   PersistentStorageFileEntry,
   PersistentStorageObject,
+  PersistentStoragePacksResponse,
+  PersistentStoragePackSelection,
+  PersistentStoragePaymentQuote,
+  PersistentStorageUpdateBucketRequest,
   PersistentStorageUpdateBucketResponse,
   ServiceJob,
   ServiceJobListed,
@@ -227,6 +232,17 @@ export function isAgentSignature(v: unknown): v is CompleteSignature {
     typeof (v as any).nonce === 'string' &&
     typeof (v as any).signature === 'string'
   )
+}
+
+// Normalize the `updatePersistentStorageBucket` argument. The method historically took a bare
+// `label: string | null`; it now takes an update object. Accept both so a caller written against the
+// old signature (a string, or `null` to clear the label) keeps working instead of silently sending an
+// empty patch (reading `.label` off a string is `undefined`) or throwing (`null.label`).
+export function normalizeBucketUpdate(
+  update: PersistentStorageUpdateBucketRequest | string | null
+): PersistentStorageUpdateBucketRequest {
+  if (update && typeof update === 'object') return update
+  return { label: update as string | null }
 }
 
 /**
@@ -812,7 +828,8 @@ export class BaseProvider {
     queueMaxWaitTime?: number,
     dockerRegistryAuth?: dockerRegistryAuth,
     outputBucketId?: string,
-    subsidyProviders?: string[]
+    subsidyProviders?: string[],
+    buckets?: BucketMount[]
   ): Promise<ComputeJob | ComputeJob[]> {
     const jobs = await this.getImpl(nodeUri).computeStart(
       nodeUri,
@@ -832,7 +849,8 @@ export class BaseProvider {
       queueMaxWaitTime,
       dockerRegistryAuth,
       outputBucketId,
-      subsidyProviders
+      subsidyProviders,
+      buckets
     )
     const job = Array.isArray(jobs) ? jobs[0] : jobs
     this.notifyIncentiveBackendJobStarted(nodeUri, computeEnv, job).catch(() => {})
@@ -853,7 +871,8 @@ export class BaseProvider {
     signal?: AbortSignal,
     queueMaxWaitTime?: number,
     dockerRegistryAuth?: dockerRegistryAuth,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob | ComputeJob[]> {
     const jobs = await this.getImpl(nodeUri).freeComputeStart(
       nodeUri,
@@ -869,7 +888,8 @@ export class BaseProvider {
       signal,
       queueMaxWaitTime,
       dockerRegistryAuth,
-      outputBucketId
+      outputBucketId,
+      buckets
     )
     const job = Array.isArray(jobs) ? jobs[0] : jobs
     this.notifyIncentiveBackendJobStarted(nodeUri, computeEnv, job).catch(() => {})
@@ -1841,12 +1861,7 @@ export class BaseProvider {
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     payload: PersistentStorageCreateBucketRequest,
     signal?: AbortSignal
-  ): Promise<{
-    bucketId: string
-    owner: string
-    accessList: PersistentStorageAccessList[]
-    label?: string | null
-  }> {
+  ): Promise<PersistentStorageCreateBucketResponse> {
     return this.getImpl(nodeUri).createPersistentStorageBucket(
       nodeUri,
       signerOrAuthToken,
@@ -1859,14 +1874,58 @@ export class BaseProvider {
     nodeUri: OceanNode,
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
-    label: string | null,
+    // Accepts a bare `string | null` label for back-compat with the pre-sharing signature.
+    update: PersistentStorageUpdateBucketRequest | string | null,
     signal?: AbortSignal
   ): Promise<PersistentStorageUpdateBucketResponse> {
     return this.getImpl(nodeUri).updatePersistentStorageBucket(
       nodeUri,
       signerOrAuthToken,
       bucketId,
-      label,
+      update,
+      signal
+    )
+  }
+
+  // List the paid-storage packs the node offers (public read; no auth).
+  public async listPersistentStoragePacks(
+    nodeUri: OceanNode,
+    chainId?: number,
+    signal?: AbortSignal
+  ): Promise<PersistentStoragePacksResponse> {
+    return this.getImpl(nodeUri).listPersistentStoragePacks(nodeUri, chainId, signal)
+  }
+
+  // Quote the escrow payment for a pack (new bucket when bucketId is omitted; renewal otherwise).
+  public async initializePersistentStoragePayment(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
+    selection: PersistentStoragePackSelection,
+    bucketId?: string,
+    signal?: AbortSignal
+  ): Promise<PersistentStoragePaymentQuote> {
+    return this.getImpl(nodeUri).initializePersistentStoragePayment(
+      nodeUri,
+      signerOrAuthToken,
+      selection,
+      bucketId,
+      signal
+    )
+  }
+
+  // Renew/upgrade a bucket by paying for a pack again (owner only; escrow must be funded first).
+  public async payPersistentStorageBucket(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
+    bucketId: string,
+    selection: PersistentStoragePackSelection,
+    signal?: AbortSignal
+  ): Promise<PersistentStorageCreateBucketResponse> {
+    return this.getImpl(nodeUri).payPersistentStorageBucket(
+      nodeUri,
+      signerOrAuthToken,
+      bucketId,
+      selection,
       signal
     )
   }
