@@ -4,6 +4,7 @@ import { OceanNodeProviderError } from '../../utils/ProviderErrors.js'
 import { redactSensitiveFields, buildCollectFeesParams } from '../../utils/General.js'
 import {
   StorageObject,
+  BucketMount,
   FileInfo,
   ComputeJob,
   ComputeOutput,
@@ -28,12 +29,16 @@ import {
   CollectFeesResult,
   NodeMetricsSnapshot,
   NodeMetricsHistoryResult,
-  PersistentStorageAccessList,
   PersistentStorageBucket,
   PersistentStorageCreateBucketRequest,
+  PersistentStorageCreateBucketResponse,
   PersistentStorageDeleteFileResponse,
   PersistentStorageFileEntry,
   PersistentStorageObject,
+  PersistentStoragePacksResponse,
+  PersistentStoragePackSelection,
+  PersistentStoragePaymentQuote,
+  PersistentStorageUpdateBucketRequest,
   PersistentStorageUpdateBucketResponse,
   ServiceJob,
   ServiceJobListed,
@@ -72,7 +77,8 @@ import {
   getAuthorization,
   isAgentSignature,
   assertAdminSigner,
-  signAuthTokenMessage
+  signAuthTokenMessage,
+  normalizeBucketUpdate
 } from './BaseProvider.js'
 import { type P2PRequestBodyStream } from './P2pProvider.js'
 
@@ -852,7 +858,8 @@ export class HttpProvider {
     queueMaxWaitTime?: number,
     dockerRegistryAuth?: dockerRegistryAuth,
     outputBucketId?: string,
-    subsidyProviders?: string[]
+    subsidyProviders?: string[],
+    buckets?: BucketMount[]
   ): Promise<ComputeJob | ComputeJob[]> {
     const computeStartUrl = this.baseUrl(nodeUri) + '/api/services/compute'
 
@@ -900,6 +907,7 @@ export class HttpProvider {
       }
     }
     if (outputBucketId) payload.outputBucketId = outputBucketId
+    if (buckets) payload.buckets = buckets
     if (subsidyProviders) payload.subsidyProviders = subsidyProviders
     if (policyServer) payload.policyServer = policyServer
     if (queueMaxWaitTime) payload.queueMaxWaitTime = queueMaxWaitTime
@@ -966,7 +974,8 @@ export class HttpProvider {
     signal?: AbortSignal,
     queueMaxWaitTime?: number,
     dockerRegistryAuth?: dockerRegistryAuth,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob | ComputeJob[]> {
     const computeStartUrl = this.baseUrl(nodeUri) + '/api/services/freeCompute'
 
@@ -1005,6 +1014,7 @@ export class HttpProvider {
       }
     }
     if (outputBucketId) payload.outputBucketId = outputBucketId
+    if (buckets) payload.buckets = buckets
 
     if (policyServer) payload.policyServer = policyServer
     if (queueMaxWaitTime) payload.queueMaxWaitTime = queueMaxWaitTime
@@ -2132,17 +2142,19 @@ export class HttpProvider {
     })
   }
 
+  // Create a bucket. On a paid node pass the pack fields (chainId/feeToken/packId) and authorize the
+  // escrow first (see initializePersistentStoragePayment); the node settles the payment on create.
+  // IMPORTANT: if the result has `pendingRecovery: true` the escrow WAS charged but validity could not
+  // be finalized — the bucket exists; finish it with `payPersistentStorageBucket(bucketId, ...)`, and
+  // NEVER re-create (that double-charges). To make a paid create itself retry-safe, pass a stable
+  // `payload.idempotencyKey` (a UUIDv4, reused across retries): the node uses it as the bucketId, so a
+  // retry after a lost response returns the same bucket instead of charging again.
   public async createPersistentStorageBucket(
     nodeUri: string,
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     payload: PersistentStorageCreateBucketRequest,
     signal?: AbortSignal
-  ): Promise<{
-    bucketId: string
-    owner: string
-    accessList: PersistentStorageAccessList[]
-    label?: string | null
-  }> {
+  ): Promise<PersistentStorageCreateBucketResponse> {
     const route = this.baseUrl(nodeUri) + '/api/services/persistentStorage/buckets'
     const authPayload = await this.getSignedCommandParams(
       nodeUri,
@@ -2160,7 +2172,116 @@ export class HttpProvider {
       body: JSON.stringify({
         ...authPayload,
         accessLists: payload.accessLists ?? [],
-        label: payload.label
+        writeAccessLists: payload.writeAccessLists ?? [],
+        label: payload.label,
+        // Paid mode: the node settles the escrow for this pack on create. Omitted on a free node.
+        chainId: payload.chainId,
+        feeToken: payload.feeToken,
+        packId: payload.packId,
+        subsidyProviders: payload.subsidyProviders,
+        // Optional idempotency key (becomes the bucketId) so a retry after a lost response is safe.
+        idempotencyKey: payload.idempotencyKey
+      }),
+      signal
+    })
+    if (!response.ok) throw new Error(await response.text())
+    return response.json()
+  }
+
+  // List the storage packs this node offers (public read — no auth). Optional `chainId` filter.
+  public async listPersistentStoragePacks(
+    nodeUri: string,
+    chainId?: number,
+    signal?: AbortSignal
+  ): Promise<PersistentStoragePacksResponse> {
+    const route = this.baseUrl(nodeUri) + '/api/services/persistentStorage/packs'
+    const url =
+      chainId === undefined ? route : `${route}?chainId=${encodeURIComponent(chainId)}`
+    const response = await fetch(url, { method: 'GET', signal })
+    if (!response.ok) throw new Error(await response.text())
+    return response.json()
+  }
+
+  // Quote the escrow payment for a pack. For a NEW bucket omit `bucketId`; to renew/upgrade an
+  // existing bucket pass its `bucketId`. Returns the escrow address/payee/token + the amount to
+  // authorize and the min lock window. The quote's `cost`/`amount` are HUMAN token units (NOT wei):
+  // pass `amount` straight to the escrow helper (e.g. EscrowContract.verifyFundsForEscrowPayment),
+  // which converts to base units internally — do NOT run it through `unitsToAmount`/`parseUnits`
+  // (that would under-fund the escrow by 10^decimals; unlike the compute flow, the node already
+  // returns human units here). Read-only; charges nothing. Note: the quote always reflects the full
+  // pack price — `selection.subsidyProviders` does not affect it and is ignored by this call (it
+  // takes effect only at create/pay settlement).
+  public async initializePersistentStoragePayment(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
+    selection: PersistentStoragePackSelection,
+    bucketId?: string,
+    signal?: AbortSignal
+  ): Promise<PersistentStoragePaymentQuote> {
+    const route = bucketId
+      ? this.baseUrl(nodeUri) +
+        `/api/services/persistentStorage/buckets/${encodeURIComponent(
+          bucketId
+        )}/payment/initialize`
+      : this.baseUrl(nodeUri) + '/api/services/persistentStorage/payment/initialize'
+    const authPayload = await this.getSignedCommandParams(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+      signal
+    )
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (typeof signerOrAuthToken === 'string') {
+      headers.Authorization = signerOrAuthToken
+    }
+    const response = await fetch(route, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...authPayload,
+        chainId: selection.chainId,
+        feeToken: selection.feeToken,
+        packId: selection.packId
+      }),
+      signal
+    })
+    if (!response.ok) throw new Error(await response.text())
+    return response.json()
+  }
+
+  // Renew or upgrade an existing bucket by paying for a pack again (owner only; same-or-larger pack).
+  // The payer must have funded + authorized escrow first (see initializePersistentStoragePayment).
+  // Also the recovery path for a create that returned `pendingRecovery: true`: calling pay credits the
+  // already-claimed payment without charging again.
+  public async payPersistentStorageBucket(
+    nodeUri: string,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
+    bucketId: string,
+    selection: PersistentStoragePackSelection,
+    signal?: AbortSignal
+  ): Promise<PersistentStorageCreateBucketResponse> {
+    const route =
+      this.baseUrl(nodeUri) +
+      `/api/services/persistentStorage/buckets/${encodeURIComponent(bucketId)}/pay`
+    const authPayload = await this.getSignedCommandParams(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+      signal
+    )
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (typeof signerOrAuthToken === 'string') {
+      headers.Authorization = signerOrAuthToken
+    }
+    const response = await fetch(route, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...authPayload,
+        chainId: selection.chainId,
+        feeToken: selection.feeToken,
+        packId: selection.packId,
+        subsidyProviders: selection.subsidyProviders
       }),
       signal
     })
@@ -2440,13 +2561,18 @@ export class HttpProvider {
     return response.json()
   }
 
+  // Owner-only update of a bucket's label and/or access lists. Only the fields present in `update`
+  // are changed on the node (bucket sharing must be enabled on the node for the access-list fields).
   public async updatePersistentStorageBucket(
     nodeUri: string,
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
-    label: string | null,
+    // Back-compat: a bare `string | null` is treated as the label (the pre-sharing signature), so
+    // callers written against the old `label`-only API keep working. New callers pass the object.
+    update: PersistentStorageUpdateBucketRequest | string | null,
     signal?: AbortSignal
   ): Promise<PersistentStorageUpdateBucketResponse> {
+    const patch = normalizeBucketUpdate(update)
     const routeBase =
       this.baseUrl(nodeUri) +
       `/api/services/persistentStorage/buckets/${encodeURIComponent(bucketId)}`
@@ -2462,10 +2588,15 @@ export class HttpProvider {
     }
 
     const query = this.buildQuery({ ...authPayload })
+    // Undefined fields are dropped by JSON.stringify, so the node leaves them unchanged.
     const response = await fetch(`${routeBase}?${query.toString()}`, {
       method: 'PATCH',
       headers,
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({
+        label: patch.label,
+        accessLists: patch.accessLists,
+        writeAccessLists: patch.writeAccessLists
+      }),
       signal
     })
     if (!response.ok) throw new Error(await response.text())
