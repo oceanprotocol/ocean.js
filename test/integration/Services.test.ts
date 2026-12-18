@@ -441,7 +441,7 @@ describe('Service on Demand flow tests', () => {
       await ProviderInstance.getServiceStatus(providerUrl, consumerAccount, serviceId)
     ).find((j) => j.serviceId === serviceId)
     assert(before?.endpoints?.[0], 'expected the running service to have an endpoint')
-    const containerPort = before.endpoints[0].containerPort
+    const { containerPort } = before.endpoints[0]
     const oldContainerId = before.containerId
 
     // DISCRIMINATING check that `ports` actually reaches the node: host port 1 is below the

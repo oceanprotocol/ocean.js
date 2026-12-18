@@ -76,7 +76,14 @@ describe('Persistent storage paid-bucket request construction', () => {
   it('listPersistentStoragePacks surfaces a pack accessList (free + gated packs)', async () => {
     stubFetch({
       packs: [
-        { id: 'free-1gb', sizeGB: 1, durationDays: 30, price: 0, chainId: 8996, feeToken: '0x1' },
+        {
+          id: 'free-1gb',
+          sizeGB: 1,
+          durationDays: 30,
+          price: 0,
+          chainId: 8996,
+          feeToken: '0x1'
+        },
         {
           id: 'staff',
           sizeGB: 5,
