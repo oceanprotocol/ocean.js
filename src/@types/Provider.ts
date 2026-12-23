@@ -2,6 +2,7 @@ import { type Multiaddr } from '@multiformats/multiaddr'
 import { Signer } from 'ethers'
 import type { PeerId } from '@libp2p/interface'
 import type { AccessList } from './AccessList.js'
+import type { PersistentStoragePricing } from './File.js'
 export interface ProviderFees {
   providerFeeAddress: string
   providerFeeToken: string
@@ -222,6 +223,11 @@ export interface NodeStatus {
     // bucket's owner can use it and creating a bucket with accessLists is rejected. Absent on
     // nodes that predate the setting, which always honour access lists.
     allowBucketSharing?: boolean
+    // Whether the node charges for buckets (>=1 pack configured). false => free/permanent buckets.
+    paid?: boolean
+    // The operator's pack catalogue, announced only in paid mode so clients can discover pricing
+    // straight from node status (same public data as the persistentStorageListPacks command).
+    pricing?: PersistentStoragePricing
   }
 }
 
@@ -397,6 +403,9 @@ export const PROTOCOL_COMMANDS = {
   PERSISTENT_STORAGE_GET_FILE_OBJECT: 'persistentStorageGetFileObject',
   PERSISTENT_STORAGE_DELETE_FILE: 'persistentStorageDeleteFile',
   PERSISTENT_STORAGE_DOWNLOAD_FILE: 'persistentStorageDownloadFile',
+  PERSISTENT_STORAGE_LIST_PACKS: 'persistentStorageListPacks',
+  PERSISTENT_STORAGE_INITIALIZE_PAYMENT: 'persistentStorageInitializePayment',
+  PERSISTENT_STORAGE_PAY_BUCKET: 'persistentStoragePayBucket',
   SERVICE_GET_TEMPLATES: 'serviceGetTemplates',
   SERVICE_START: 'serviceStart',
   SERVICE_STOP: 'serviceStop',
