@@ -221,6 +221,17 @@ describe('findStorageProviders (stubbed provider lookups — no live fleet)', ()
     expect(res.error).to.equal('network unreachable')
   })
 
+  it('flags partial even when the DHT walk failed with an empty error message', async () => {
+    // getProvidersForStringResult reports `err?.message ?? String(err)`, so a bare `new Error()`
+    // surfaces as `error: ''`. A truthiness check would drop it and mislabel the broken walk as a
+    // genuinely empty one (no `partial`); it must still be flagged partial.
+    stubLookupFailure([], '')
+    const res = await provider.findStorageProviders({ sizeGB: 1 })
+    expect(res.providers).to.deep.equal([])
+    expect(res.partial).to.equal(true)
+    expect(res.error).to.be.a('string').and.not.equal('')
+  })
+
   it('returns an empty (non-partial) result when nobody announced', async () => {
     stubAnnouncements({})
     const res = await provider.findStorageProviders({ sizeGB: 1 })
@@ -316,6 +327,39 @@ describe('findStorageProviders: hardening, abort, lookup keys, boundaries', () =
         pricing: {
           packs: { '1': [{ feeToken: '0xT', packs: [{ sizeGB: NaN, price: 5 }] }] }
         }
+      },
+      // missing `id`: the selector the caller needs to quote/buy — an offer without it is unusable
+      {
+        paid: true,
+        pricing: {
+          packs: { '1': [{ feeToken: '0xT', packs: [{ sizeGB: 100, price: 5 }] }] }
+        }
+      },
+      // non-string / empty `id`
+      {
+        paid: true,
+        pricing: {
+          packs: {
+            '1': [{ feeToken: '0xT', packs: [{ id: 42, sizeGB: 100, price: 5 }] }]
+          }
+        }
+      },
+      {
+        paid: true,
+        pricing: {
+          packs: {
+            '1': [{ feeToken: '0xT', packs: [{ id: '', sizeGB: 100, price: 5 }] }]
+          }
+        }
+      },
+      // missing / non-finite `durationDays`
+      {
+        paid: true,
+        pricing: {
+          packs: {
+            '1': [{ feeToken: '0xT', packs: [{ id: 'p', sizeGB: 100, price: 5 }] }]
+          }
+        }
       }
     ]
     for (const ps of malformed) {
@@ -388,7 +432,12 @@ describe('findStorageProviders: hardening, abort, lookup keys, boundaries', () =
       paid: true,
       pricing: {
         packs: {
-          '8453': [{ feeToken: '0xAbCdEf', packs: [{ sizeGB: 10, price: 3 }] }]
+          '8453': [
+            {
+              feeToken: '0xAbCdEf',
+              packs: [{ id: 'p', sizeGB: 10, durationDays: 30, price: 3 }]
+            }
+          ]
         }
       }
     })

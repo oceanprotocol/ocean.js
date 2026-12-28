@@ -415,12 +415,18 @@ function flattenPricingPacks(pricing: any): StoragePackOffer[] {
       if (typeof feeToken !== 'string' || !Array.isArray(group?.packs)) continue
       for (const pack of group.packs) {
         // Every field used downstream must be the right primitive type: this is untrusted peer
-        // data. `sizeGB` and `price` must be finite numbers (a string `price: "5"` would otherwise
-        // coerce truthy through `price > 0` and falsely confirm a paid pack); `feeToken` is already
-        // a string here. A pack failing any of these is dropped, not coerced.
+        // data. `sizeGB`, `price` and `durationDays` must be finite numbers (a string `price: "5"`
+        // would otherwise coerce truthy through `price > 0` and falsely confirm a paid pack), and
+        // `id` must be a non-empty string — it is the selector the caller needs to quote/buy the
+        // pack (`PersistentStoragePackSelection.packId`), so an offer without it is unusable as
+        // advertised. `feeToken` is already a string here. A pack failing any of these is dropped,
+        // not coerced.
         if (
           pack == null ||
+          typeof pack.id !== 'string' ||
+          pack.id.length === 0 ||
           !Number.isFinite(pack.sizeGB) ||
+          !Number.isFinite(pack.durationDays) ||
           !Number.isFinite(pack.price)
         ) {
           continue
@@ -903,7 +909,12 @@ export class BaseProvider {
     const recordsById = new Map<string, P2pProviderRecord>()
     let lookupError: string | null = null
     for (const { records, error } of lookups) {
-      if (error && lookupError == null) lookupError = error
+      // Test for presence, not truthiness: a walk that broke on `new Error()` reports `error: ''`
+      // (getProvidersForStringResult: `err?.message ?? String(err)`), and `''` is a real failure.
+      // Dropping it here would make a broken lookup look like a genuinely empty one — no `partial`.
+      if (error != null && lookupError == null) {
+        lookupError = error.length > 0 ? error : 'storage DHT lookup failed'
+      }
       for (const record of records) {
         if (!recordsById.has(record.id)) recordsById.set(record.id, record)
       }
