@@ -130,8 +130,10 @@ function largestPowerOfTwoAtMost(value: number): number {
  * verify a candidate against its real `status` before trusting a bucket match; the bucket is a
  * coarse prefilter, not an answer by itself.
  *
- * A caller with a fractional size (e.g. "1.5 GB") must floor it to an integer before calling
- * this — the function rejects non-integers rather than guessing a rounding direction.
+ * A caller with a fractional size (e.g. "1.5 GB") must round it to an integer before calling this
+ * — the function rejects non-integers rather than guessing a rounding direction. For a capacity
+ * requirement, round UP (`Math.ceil`): the downward bucketing done here is a prefilter, but the
+ * caller's real size still has to cover the data.
  */
 export function storageBucketFor(value: number): number {
   if (!Number.isInteger(value) || value < 1) {

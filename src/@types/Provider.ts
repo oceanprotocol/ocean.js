@@ -125,7 +125,13 @@ export interface FindIndexingProvidersResult {
  * optionally a payment token/chain) — never a hand-built JSON string, never a content id.
  */
 export interface FindStorageProvidersRequest {
-  /** The storage size the caller needs, in GB. A positive integer (floor a fractional size first). */
+  /**
+   * The storage size the caller needs, in GB. A positive integer — round a fractional capacity
+   * requirement UP (`Math.ceil`) first, never down: the confirmation gate matches packs with
+   * `sizeGB >= request.sizeGB`, so flooring 1.5 to 1 would accept a 1 GB pack that cannot hold the
+   * data (and 0.5 would floor to 0, which this call rejects). The SDK still buckets the size down
+   * on its own when it builds the coarse DHT lookup key.
+   */
   sizeGB: number
   /**
    * Search free storage instead of paid. Default `false` (paid). A free search also looks up the

@@ -865,6 +865,12 @@ export class BaseProvider {
     request: FindStorageProvidersRequest
   ): Promise<FindStorageProvidersResult> {
     const { sizeGB, free = false, chainId, token, signal } = request
+    // Snapshot the matching criteria once, up front. The DHT lookup key is built from these fields
+    // and the per-candidate confirmation must use the SAME values — read the live `request` object
+    // again at confirmation time and a caller mutating it mid-await (it is still holding a reference,
+    // e.g. to flip the AbortSignal) could make the two disagree, confirming a candidate the lookup
+    // never searched for.
+    const criteria: FindStorageProvidersRequest = { sizeGB, free, chainId, token }
     if (!Number.isInteger(sizeGB) || sizeGB < 1) {
       throw new Error(
         `findStorageProviders: "sizeGB" must be a positive integer, got ${sizeGB}`
@@ -938,7 +944,7 @@ export class BaseProvider {
         const status = await this.getNodeStatus(candidateNode, signal)
         const ps = status?.persistentStorage
         if (ps == null || typeof ps !== 'object') return undefined
-        const match = storageProviderMatch(candidateNode, ps, request)
+        const match = storageProviderMatch(candidateNode, ps, criteria)
         if (match) return match
       } catch (err: any) {
         if (signal?.aborted) confirmationInterrupted = true

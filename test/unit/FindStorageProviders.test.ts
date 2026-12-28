@@ -314,33 +314,58 @@ describe('findStorageProviders: hardening, abort, lookup keys, boundaries', () =
       { paid: true, pricing: { packs: { '1': 'nope' } } }, // groups non-array
       { paid: true, pricing: { packs: { '1': [{ feeToken: '0xT', packs: 'x' }] } } },
       { paid: true, pricing: { packs: { '1': [{ feeToken: '0xT', packs: [null] }] } } },
-      // string price must NOT coerce through `> 0`
-      {
-        paid: true,
-        pricing: {
-          packs: { '1': [{ feeToken: '0xT', packs: [{ sizeGB: 100, price: '5' }] }] }
-        }
-      },
-      // NaN / negative sizes
-      {
-        paid: true,
-        pricing: {
-          packs: { '1': [{ feeToken: '0xT', packs: [{ sizeGB: NaN, price: 5 }] }] }
-        }
-      },
-      // missing `id`: the selector the caller needs to quote/buy — an offer without it is unusable
-      {
-        paid: true,
-        pricing: {
-          packs: { '1': [{ feeToken: '0xT', packs: [{ sizeGB: 100, price: 5 }] }] }
-        }
-      },
-      // non-string / empty `id`
+      // string price must NOT coerce through `> 0`. Valid in every OTHER field, so the pack is
+      // dropped ONLY because `price` is a string — if the coercion guard regressed, it would confirm.
       {
         paid: true,
         pricing: {
           packs: {
-            '1': [{ feeToken: '0xT', packs: [{ id: 42, sizeGB: 100, price: 5 }] }]
+            '1': [
+              {
+                feeToken: '0xT',
+                packs: [{ id: 'p', sizeGB: 100, durationDays: 30, price: '5' }]
+              }
+            ]
+          }
+        }
+      },
+      // NaN size — valid in every other field, so only the non-finite `sizeGB` can drop it
+      {
+        paid: true,
+        pricing: {
+          packs: {
+            '1': [
+              {
+                feeToken: '0xT',
+                packs: [{ id: 'p', sizeGB: NaN, durationDays: 30, price: 5 }]
+              }
+            ]
+          }
+        }
+      },
+      // missing `id`: the selector the caller needs to quote/buy — an offer without it is unusable.
+      // Valid in every other field, so the missing `id` is the sole reason it is dropped.
+      {
+        paid: true,
+        pricing: {
+          packs: {
+            '1': [
+              { feeToken: '0xT', packs: [{ sizeGB: 100, durationDays: 30, price: 5 }] }
+            ]
+          }
+        }
+      },
+      // non-string / empty `id` (valid otherwise, so only the `id` type/emptiness can drop it)
+      {
+        paid: true,
+        pricing: {
+          packs: {
+            '1': [
+              {
+                feeToken: '0xT',
+                packs: [{ id: 42, sizeGB: 100, durationDays: 30, price: 5 }]
+              }
+            ]
           }
         }
       },
@@ -348,7 +373,12 @@ describe('findStorageProviders: hardening, abort, lookup keys, boundaries', () =
         paid: true,
         pricing: {
           packs: {
-            '1': [{ feeToken: '0xT', packs: [{ id: '', sizeGB: 100, price: 5 }] }]
+            '1': [
+              {
+                feeToken: '0xT',
+                packs: [{ id: '', sizeGB: 100, durationDays: 30, price: 5 }]
+              }
+            ]
           }
         }
       },
@@ -389,12 +419,15 @@ describe('findStorageProviders: hardening, abort, lookup keys, boundaries', () =
   })
 
   it('a prototype-pollution-ish chain key does not throw and does not surface a NaN-chain pack', async () => {
+    // The packs themselves are fully valid, so the ONLY thing that can drop them is the non-finite
+    // chain key — if the NaN-chain guard regressed, the `abc` pack would be surfaced.
+    const validPack = { id: 'p', sizeGB: 100, durationDays: 30, price: 5 }
     const ps = {
       paid: true,
       pricing: {
         packs: {
-          __proto__: [{ feeToken: '0xT', packs: [{ sizeGB: 100, price: 5 }] }],
-          abc: [{ feeToken: '0xT', packs: [{ sizeGB: 100, price: 5 }] }]
+          __proto__: [{ feeToken: '0xT', packs: [{ ...validPack }] }],
+          abc: [{ feeToken: '0xT', packs: [{ ...validPack }] }]
         }
       }
     }
@@ -417,10 +450,19 @@ describe('findStorageProviders: hardening, abort, lookup keys, boundaries', () =
   })
 
   it('paid search excludes a price-0 pack even if it is big enough', async () => {
+    // Valid in every field EXCEPT the zero price, so the only thing that can exclude it is the
+    // `price > 0` paid gate — not an incidentally-missing `id`/`durationDays`.
     stubSingle({
       paid: true,
       pricing: {
-        packs: { '1': [{ feeToken: '0xT', packs: [{ sizeGB: 100, price: 0 }] }] }
+        packs: {
+          '1': [
+            {
+              feeToken: '0xT',
+              packs: [{ id: 'p', sizeGB: 100, durationDays: 30, price: 0 }]
+            }
+          ]
+        }
       }
     })
     const res = await provider.findStorageProviders({ sizeGB: 1 })
