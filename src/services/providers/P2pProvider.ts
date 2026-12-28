@@ -4223,6 +4223,40 @@ export class P2pProvider {
     return this.sendP2pCommand(nodeUri, PROTOCOL_COMMANDS.PUSH_CONFIG, payload)
   }
 
+  /**
+   * Fail closed on a gateway/dial-failure envelope from a paid-storage command.
+   *
+   * `sendP2pCommand` hands back the peer's reply body even when, after the retry budget is
+   * spent, that body is a dial-failure envelope (`{ error: 'Cannot connect to peer' }`) rather
+   * than the command's result — the general P2P contract, kept so `.error` readers still work.
+   * These paid-storage results are typed with no caller-checked `error`, and the HTTP transport
+   * already throws on the equivalent unreachable-node failure, so align P2P: reject a reply that
+   * is missing its required success field (`requiredKey`). A genuine node reply to these commands
+   * always carries that field — including a `pendingRecovery` bucket response, or a create/pay
+   * response that also carries a node `error` note (a legitimate field here) — so it passes
+   * through unchanged, matching what HTTP returns for the same body.
+   */
+  private assertPaidStorageReply<T>(
+    result: any,
+    requiredKey: keyof T & string,
+    command: string
+  ): T {
+    if (
+      result == null ||
+      typeof result !== 'object' ||
+      result[requiredKey] === undefined
+    ) {
+      const detail =
+        typeof result?.error === 'string'
+          ? result.error
+          : result?.error != null
+            ? JSON.stringify(result.error)
+            : `missing "${requiredKey}"`
+      throw new Error(`P2P ${command} failed: ${detail}`)
+    }
+    return result as T
+  }
+
   public async createPersistentStorageBucket(
     nodeUri: OceanNode,
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
@@ -4235,7 +4269,7 @@ export class P2pProvider {
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET,
       signal
     )
-    return this.sendP2pCommand(
+    const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET,
       {
@@ -4251,6 +4285,11 @@ export class P2pProvider {
       },
       signerOrAuthToken,
       signal
+    )
+    return this.assertPaidStorageReply<PersistentStorageCreateBucketResponse>(
+      result,
+      'bucketId',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET
     )
   }
 
@@ -4290,12 +4329,17 @@ export class P2pProvider {
     chainId?: number,
     signal?: AbortSignal
   ): Promise<PersistentStoragePacksResponse> {
-    return this.sendP2pCommand(
+    const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
       { chainId },
       undefined,
       signal
+    )
+    return this.assertPaidStorageReply<PersistentStoragePacksResponse>(
+      result,
+      'packs',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS
     )
   }
 
@@ -4313,7 +4357,7 @@ export class P2pProvider {
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
       signal
     )
-    return this.sendP2pCommand(
+    const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
       {
@@ -4325,6 +4369,11 @@ export class P2pProvider {
       },
       signerOrAuthToken,
       signal
+    )
+    return this.assertPaidStorageReply<PersistentStoragePaymentQuote>(
+      result,
+      'amount',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT
     )
   }
 
@@ -4342,7 +4391,7 @@ export class P2pProvider {
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
       signal
     )
-    return this.sendP2pCommand(
+    const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
       {
@@ -4355,6 +4404,11 @@ export class P2pProvider {
       },
       signerOrAuthToken,
       signal
+    )
+    return this.assertPaidStorageReply<PersistentStorageCreateBucketResponse>(
+      result,
+      'bucketId',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET
     )
   }
 
