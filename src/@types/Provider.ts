@@ -2,7 +2,7 @@ import { type Multiaddr } from '@multiformats/multiaddr'
 import { Signer } from 'ethers'
 import type { PeerId } from '@libp2p/interface'
 import type { AccessList } from './AccessList.js'
-import type { PersistentStoragePricing } from './File.js'
+import type { PersistentStoragePricing, StoragePackOffer } from './File.js'
 export interface ProviderFees {
   providerFeeAddress: string
   providerFeeToken: string
@@ -120,6 +120,74 @@ export interface FindIndexingProvidersResult {
   error?: string
 }
 
+/**
+ * A typed request to `BaseProvider.findStorageProviders`. Built from an ordinary desired size (and
+ * optionally a payment token/chain) — never a hand-built JSON string, never a content id.
+ */
+export interface FindStorageProvidersRequest {
+  /** The storage size the caller needs, in GB. A positive integer (floor a fractional size first). */
+  sizeGB: number
+  /**
+   * Search free storage instead of paid. Default `false` (paid). A free search also looks up the
+   * bare free marker, so an unlimited free node (which advertises no sized string) is still found.
+   */
+  free?: boolean
+  /**
+   * Optional payment filter (paid search only): only nodes that take this token on this chain.
+   * `chainId` and `token` must be given together (enforced only for a paid search). A free search
+   * ignores them silently — free storage has no payment token — and does not reject a stray one.
+   */
+  chainId?: number
+  token?: string
+  signal?: AbortSignal
+}
+
+/**
+ * A node that announced storage on the DHT *and* whose live status confirms a matching offering —
+ * the announcement alone is only a prefilter (a DHT provider record can outlive the config that
+ * produced it). `node` is directly usable as the `node` argument to the persistent-storage calls
+ * on this SDK. The remaining fields are the confirmed, exact offering read from the node's status.
+ */
+export interface StorageProviderMatch {
+  node: NodeP2P
+  /** The node's billing mode (`status.persistentStorage.paid`). */
+  paid: boolean
+  /**
+   * Paid match: the packs on this node (flattened with chain + token) that satisfy the request
+   * (size >= requested, matching free flag, and the payment filter if one was given). The caller
+   * picks one and buys it. Empty for a pure free-mode match. An `accessList`-gated pack is included
+   * (the gate is enforced by the node on buy); read `pack.accessList` to preflight eligibility.
+   */
+  packs: StoragePackOffer[]
+  /**
+   * Free-mode match: the node's per-bucket free size cap in GB, or `undefined` for an unlimited
+   * free node (one that reports no cap). Only set when the match came from a free-mode node, not
+   * from a free pack on a paid node.
+   */
+  freeSizeGB?: number
+}
+
+/**
+ * Result of `BaseProvider.findStorageProviders`. Always a typed value, even when nothing matched —
+ * "nothing found" is a normal outcome here, never a thrown error.
+ */
+export interface FindStorageProvidersResult {
+  /** Nodes that announced matching storage *and* confirmed it via their status. */
+  providers: StorageProviderMatch[]
+  /**
+   * Every peer id that announced a matching capability on the DHT, before confirmation — so an
+   * empty `providers` is never a mystery (announced-but-unconfirmed vs nothing announced at all).
+   */
+  providerIds: string[]
+  /**
+   * Set when the result is not the full story: a DHT walk ended early, or the signal was aborted
+   * before every announced candidate could be confirmed.
+   */
+  partial?: true
+  /** Present alongside `partial`, describing why the result is incomplete. */
+  error?: string
+}
+
 export interface NodeStatusMaintenance {
   enabled: boolean
   /** Detailed status only: compute jobs still running while draining. */
@@ -228,6 +296,11 @@ export interface NodeStatus {
     // The operator's pack catalogue, announced only in paid mode so clients can discover pricing
     // straight from node status (same public data as the persistentStorageListPacks command).
     pricing?: PersistentStoragePricing
+    // Free mode only (no pricing): the per-bucket size cap in whole GB when the node has a quota
+    // configured — including `0` for a sub-1GB cap. ABSENT means the node is unlimited (no quota).
+    // So a client reads absence as "unlimited" (matches any size) and a present value (incl. `0`)
+    // as a finite cap to check the requested size against.
+    freeSizeGB?: number
   }
 }
 

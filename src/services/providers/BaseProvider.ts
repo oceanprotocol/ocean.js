@@ -19,6 +19,9 @@ import {
   FindIndexingProvidersRequest,
   FindIndexingProvidersResult,
   IndexingProviderMatch,
+  FindStorageProvidersRequest,
+  FindStorageProvidersResult,
+  StorageProviderMatch,
   ProviderInitialize,
   ProviderComputeInitializeResults,
   UserCustomParameters,
@@ -45,6 +48,7 @@ import {
   PersistentStorageObject,
   PersistentStoragePacksResponse,
   PersistentStoragePackSelection,
+  StoragePackOffer,
   PersistentStoragePaymentQuote,
   PersistentStorageUpdateBucketRequest,
   PersistentStorageUpdateBucketResponse,
@@ -106,6 +110,11 @@ import {
 } from './P2pProvider.js'
 import { c2dBucketFor, c2dCapabilityContent } from '../../utils/C2dCapability.js'
 import { indexingCapabilityContent } from '../../utils/IndexingCapability.js'
+import {
+  storageBucketFor,
+  storageCapabilityContent,
+  STORAGE_FREE_MARKER
+} from '../../utils/StorageCapability.js'
 
 export {
   OCEAN_P2P_PROTOCOL,
@@ -383,6 +392,111 @@ function computeEnvironmentSatisfies(
       res.max >= value &&
       computeResourceMatchesModel(res, model)
   )
+}
+
+/**
+ * Flattens a node's `status.persistentStorage.pricing` into one entry per (chainId, feeToken,
+ * pack) — the same shape ocean-node's `listPacks()` returns. Tolerant of a malformed/partial
+ * status from an untrusted peer: a missing or non-object sub-field is skipped, never thrown on.
+ */
+function flattenPricingPacks(pricing: any): StoragePackOffer[] {
+  const out: StoragePackOffer[] = []
+  const packsByChain = pricing?.packs
+  if (packsByChain == null || typeof packsByChain !== 'object') return out
+  for (const [chainIdStr, groups] of Object.entries(packsByChain)) {
+    const chainId = Number(chainIdStr)
+    // Drop a non-finite chain key (a non-numeric map key such as a JSON `__proto__` entry yields
+    // NaN): a pack keyed on NaN can never match a chainId filter and is a doomed buy target without
+    // one, so it has no business being surfaced from untrusted status.
+    if (!Number.isFinite(chainId)) continue
+    if (!Array.isArray(groups)) continue
+    for (const group of groups) {
+      const feeToken = group?.feeToken
+      if (typeof feeToken !== 'string' || !Array.isArray(group?.packs)) continue
+      for (const pack of group.packs) {
+        // Every field used downstream must be the right primitive type: this is untrusted peer
+        // data. `sizeGB` and `price` must be finite numbers (a string `price: "5"` would otherwise
+        // coerce truthy through `price > 0` and falsely confirm a paid pack); `feeToken` is already
+        // a string here. A pack failing any of these is dropped, not coerced.
+        if (
+          pack == null ||
+          !Number.isFinite(pack.sizeGB) ||
+          !Number.isFinite(pack.price)
+        ) {
+          continue
+        }
+        out.push({ ...pack, chainId, feeToken })
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Confirms a DHT storage announcement against the candidate's live `status.persistentStorage`, and
+ * returns the exact matching offering (or `undefined` for no match). The DHT bucket is a coarse
+ * prefilter; this is where the real, un-bucketed size/price/token/access gate is checked.
+ *
+ * Paid search (`free` falsy): the node must be in paid mode and expose a **paid** pack (`price > 0`)
+ * with `sizeGB >= request.sizeGB`, matching the payment filter (`chainId` + `token`, case-insensitive)
+ * when one was given. All qualifying packs are returned so the caller can choose.
+ *
+ * Free search (`free: true`): matches either a **free-mode** node (`paid === false`) whose
+ * `freeSizeGB` is **absent** (the node signals unlimited — matches any size) or is a finite number
+ * `>= request.sizeGB` (a reported cap, where `0` means "<1 GB" and matches nothing), OR a paid-mode
+ * node (`paid === true`) exposing a **free** pack (`price === 0`) with `sizeGB >= request.sizeGB`.
+ * The payment filter is ignored for a free search.
+ *
+ * `paid` is read strictly (`=== true` / `=== false`): a status whose `paid` is neither (malformed,
+ * or an older node that never set it) matches nothing rather than falling through to the permissive
+ * "unlimited free" branch. `accessList`-gated packs are NOT filtered here — gating is enforced
+ * authoritatively by the node on create/pay; a caller may read `pack.accessList` on the returned
+ * offers to preflight it (advisory).
+ */
+function storageProviderMatch(
+  node: NodeP2P,
+  ps: any,
+  request: FindStorageProvidersRequest
+): StorageProviderMatch | undefined {
+  const want = request.sizeGB
+  const wantToken = request.token?.toLowerCase()
+
+  if (request.free) {
+    // Free-mode node, read strictly: paid must be an explicit `false`.
+    if (ps?.paid === false) {
+      const cap = ps?.freeSizeGB
+      // Absent (undefined) is the node's "unlimited" signal — matches any size. A present value
+      // must be a finite number >= the requested size; `0` (a sub-1GB node) therefore matches
+      // nothing. A null/string/NaN cap is malformed untrusted data and matches nothing (fail closed),
+      // never silently treated as unlimited.
+      if (cap === undefined) {
+        return { node, paid: false, packs: [] }
+      }
+      if (typeof cap === 'number' && Number.isFinite(cap) && cap >= want) {
+        return { node, paid: false, packs: [], freeSizeGB: cap }
+      }
+      return undefined
+    }
+    // Paid-mode node can still offer a free pack (price 0).
+    if (ps?.paid === true) {
+      const freePacks = flattenPricingPacks(ps?.pricing).filter(
+        (p) => p.price === 0 && p.sizeGB >= want
+      )
+      return freePacks.length > 0 ? { node, paid: true, packs: freePacks } : undefined
+    }
+    return undefined
+  }
+
+  // Paid search: a paid pack covering the size, matching the payment filter if one was given.
+  if (ps?.paid !== true) return undefined
+  const packs = flattenPricingPacks(ps?.pricing).filter(
+    (p) =>
+      p.price > 0 &&
+      p.sizeGB >= want &&
+      (request.chainId == null || p.chainId === request.chainId) &&
+      (wantToken == null || p.feeToken?.toLowerCase() === wantToken)
+  )
+  return packs.length > 0 ? { node, paid: true, packs } : undefined
 }
 
 export class BaseProvider {
@@ -707,6 +821,151 @@ export class BaseProvider {
     // key off work actually missed (`confirmationInterrupted`), not the signal's final state,
     // so a result that finished before an abort landed is not mislabelled. `lookupError` is
     // the more specific cause, so it wins.
+    const partialError =
+      lookupError ??
+      (confirmationInterrupted
+        ? 'confirmation aborted before all candidates were checked'
+        : null)
+
+    return {
+      providers,
+      providerIds,
+      ...(partialError == null ? {} : { partial: true as const, error: partialError })
+    }
+  }
+
+  /**
+   * Finds nodes that offer persistent storage of a given size — the client half of ocean-node's
+   * "advertise storage capability over the DHT". A caller passes an ordinary desired size (and,
+   * optionally, a payment token + chain) and gets back nodes that both announced a matching
+   * capability on the DHT *and* confirm it via their live status.
+   *
+   * Like `findIndexingProviders`, it takes no node/transport argument: storage discovery is a DHT
+   * lookup with no HTTP equivalent, so it always runs over the shared P2P transport.
+   *
+   * The DHT hit is only a coarse, lossy prefilter — the size is bucketed to a power of two and the
+   * exact price/pack/access-list is not on the DHT at all. Every candidate is therefore confirmed
+   * here against its live `status.persistentStorage`, and `providers` carries the exact packs (or
+   * free size) that actually satisfy the request. A candidate that cannot be reached, or whose
+   * status does not back the announcement, is dropped rather than returned.
+   *
+   * A **free** search (`free: true`) looks up both the sized free key *and* the bare free marker,
+   * then unions the announcers — an unlimited free node advertises only the marker, so without the
+   * union a sized free search would never find it.
+   *
+   * Never throws for "nothing found".
+   */
+  public async findStorageProviders(
+    request: FindStorageProvidersRequest
+  ): Promise<FindStorageProvidersResult> {
+    const { sizeGB, free = false, chainId, token, signal } = request
+    if (!Number.isInteger(sizeGB) || sizeGB < 1) {
+      throw new Error(
+        `findStorageProviders: "sizeGB" must be a positive integer, got ${sizeGB}`
+      )
+    }
+    // The payment filter only applies to a paid search (free storage has no token to pay with), so
+    // it is only validated — and only used — when `free` is falsy. A free search silently ignores a
+    // stray chainId/token rather than rejecting the call.
+    if (!free && (chainId == null) !== (token == null)) {
+      throw new Error(
+        'findStorageProviders: "chainId" and "token" must be provided together or not at all'
+      )
+    }
+    const bucket = storageBucketFor(sizeGB)
+
+    // The capability string(s) to look up. A paid search keys on Shape B when a payment filter was
+    // given, else Shape A. A free search keys on the sized free string AND the bare free marker
+    // (an unlimited free node advertises only the marker), and ignores any payment filter.
+    const contents: string[] = []
+    if (free) {
+      contents.push(storageCapabilityContent({ free: true, size: bucket }))
+      contents.push(STORAGE_FREE_MARKER)
+    } else if (chainId != null && token != null) {
+      contents.push(
+        storageCapabilityContent({ free: false, size: bucket, chainId, token })
+      )
+    } else {
+      contents.push(storageCapabilityContent({ free: false, size: bucket }))
+    }
+
+    // Walk every content on the DHT in parallel (a free search has two: the sized key and the bare
+    // marker — doing them serially would double the DHT latency), then union the announcers by id
+    // (a node can answer several of the queried strings but must be confirmed once). A walk that
+    // broke before yielding anything carries its failure as `lookupError`, kept distinct from a
+    // genuinely empty walk, exactly as findIndexingProviders does. Results are merged in the
+    // queried order so `lookupError` is deterministic (first failing content wins).
+    const lookups = await Promise.all(
+      contents.map((content) =>
+        this.p2pProvider.getProvidersForStringResult(content, signal)
+      )
+    )
+    const recordsById = new Map<string, P2pProviderRecord>()
+    let lookupError: string | null = null
+    for (const { records, error } of lookups) {
+      if (error && lookupError == null) lookupError = error
+      for (const record of records) {
+        if (!recordsById.has(record.id)) recordsById.set(record.id, record)
+      }
+    }
+    const candidates = [...recordsById.values()]
+    const providerIds = candidates.map((record) => record.id)
+
+    let confirmationInterrupted = false
+    const confirmCandidate = async (
+      record: P2pProviderRecord
+    ): Promise<StorageProviderMatch | undefined> => {
+      if (signal?.aborted) {
+        confirmationInterrupted = true
+        return undefined
+      }
+      const candidateNode: NodeP2P = {
+        nodeId: record.id,
+        multiaddress: record.multiaddrs
+      }
+      try {
+        const status = await this.getNodeStatus(candidateNode, signal)
+        const ps = status?.persistentStorage
+        if (ps == null || typeof ps !== 'object') return undefined
+        const match = storageProviderMatch(candidateNode, ps, request)
+        if (match) return match
+      } catch (err: any) {
+        if (signal?.aborted) confirmationInterrupted = true
+        LoggerInstance.debug(
+          `[findStorageProviders] could not confirm candidate ${record.id}: ${
+            err?.message ?? err
+          }`
+        )
+      }
+      return undefined
+    }
+
+    // Bounded-concurrency confirmation, identical in shape to findIndexingProviders: a stale record
+    // can point at a node that only fails after a full timeout, so cap the simultaneous hanging
+    // dials rather than confirming all at once or strictly one at a time.
+    const CONFIRM_CONCURRENCY = 6
+    const matches: Array<StorageProviderMatch | undefined> = new Array(candidates.length)
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = cursor++
+        if (index >= candidates.length) return
+        if (signal?.aborted) {
+          confirmationInterrupted = true
+          return
+        }
+        matches[index] = await confirmCandidate(candidates[index])
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(CONFIRM_CONCURRENCY, candidates.length) }, () =>
+        worker()
+      )
+    )
+    const providers = matches.filter(
+      (match): match is StorageProviderMatch => match !== undefined
+    )
+
     const partialError =
       lookupError ??
       (confirmationInterrupted
