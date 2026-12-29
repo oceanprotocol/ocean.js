@@ -2806,7 +2806,8 @@ export class HttpProvider {
       dockerEntrypoint,
       metadata,
       secureTls,
-      ports
+      ports,
+      wipeCache
     } = params ?? {}
     const route = this.baseUrl(nodeUri) + '/api/services/serviceRestart'
     const authPayload = await this.getSignedCommandParams(
@@ -2839,7 +2840,11 @@ export class HttpProvider {
         ...(secureTls !== undefined ? { secureTls } : {}),
         // Port change — independent of REUSE/RESPEC; omitted ⇒ keep current ports. The node
         // reads only `ports` on restart (never the legacy `exposedPorts`).
-        ...(ports !== undefined ? { ports } : {})
+        ...(ports !== undefined ? { ports } : {}),
+        // Cache wipe — independent of REUSE/RESPEC; omitted ⇒ keep the current cache (except
+        // after a DiskQuotaExceeded stop, where the node wipes it on restart regardless). When
+        // true the node deletes the service cache volume before re-creating the container.
+        ...(wipeCache !== undefined ? { wipeCache } : {})
       }),
       signal
     })

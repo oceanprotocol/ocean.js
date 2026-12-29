@@ -373,7 +373,14 @@ export interface ServiceContainerSpec {
 // reuses the stored container spec unchanged. `userData`/`dockerCmd`/`dockerEntrypoint`
 // keep their replace-when-supplied semantics: an omitted value reuses the stored one, an
 // explicit value (including `[]`) REPLACES it.
-export type ServiceRestartParams = ServiceContainerSpec
+export type ServiceRestartParams = ServiceContainerSpec & {
+  // Delete the service's cache volume before the container is re-created, so the restart
+  // comes up with a fresh (empty) cache. Independent of REUSE/RESPEC (like `ports`/`metadata`
+  // — it does NOT force a rebuild); omitted keeps the current cache. The wipe is irreversible
+  // and the node applies it asynchronously. Note: after a `DiskQuotaExceeded` stop the node
+  // wipes the cache on restart automatically, regardless of this flag.
+  wipeCache?: boolean
+}
 
 export interface ServiceStartParams extends ServiceContainerSpec {
   environment: string // required: the envId to run the service on
