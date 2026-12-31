@@ -28,6 +28,7 @@ import { KEEP_ALIVE } from '@libp2p/interface'
 import type { Connection, Stream, PeerId } from '@libp2p/interface'
 import {
   StorageObject,
+  BucketMount,
   FileInfo,
   ComputeJob,
   ComputeOutput,
@@ -48,12 +49,16 @@ import {
   NodeComputeJob,
   NodeMetricsSnapshot,
   NodeMetricsHistoryResult,
-  PersistentStorageAccessList,
   PersistentStorageBucket,
   PersistentStorageCreateBucketRequest,
+  PersistentStorageCreateBucketResponse,
   PersistentStorageDeleteFileResponse,
   PersistentStorageFileEntry,
   PersistentStorageObject,
+  PersistentStoragePacksResponse,
+  PersistentStoragePackSelection,
+  PersistentStoragePaymentQuote,
+  PersistentStorageUpdateBucketRequest,
   PersistentStorageUpdateBucketResponse,
   ServiceJob,
   ServiceJobListed,
@@ -99,7 +104,8 @@ import {
   getAuthorization,
   isAgentSignature,
   assertAdminSigner,
-  signAuthTokenMessage
+  signAuthTokenMessage,
+  normalizeBucketUpdate
 } from './BaseProvider.js'
 import { eciesencrypt } from '../../utils/eciesencrypt.js'
 import { assertServiceResultTarget } from './serviceResult.js'
@@ -3225,7 +3231,8 @@ export class P2pProvider {
     queueMaxWaitTime?: number,
     dockerRegistryAuth?: dockerRegistryAuth,
     outputBucketId?: string,
-    subsidyProviders?: string[]
+    subsidyProviders?: string[],
+    buckets?: BucketMount[]
   ): Promise<ComputeJob | ComputeJob[]> {
     const { consumerAddress, nonce, signature } = await this.getSignedCommandParams(
       nodeUri,
@@ -3266,6 +3273,7 @@ export class P2pProvider {
       if (nodeKey) body.output = eciesencrypt(nodeKey, JSON.stringify(output))
     }
     if (outputBucketId) body.outputBucketId = outputBucketId
+    if (buckets) body.buckets = buckets
 
     const result = await this.sendP2pCommand(
       nodeUri,
@@ -3294,7 +3302,8 @@ export class P2pProvider {
     signal?: AbortSignal,
     queueMaxWaitTime?: number,
     dockerRegistryAuth?: dockerRegistryAuth,
-    outputBucketId?: string
+    outputBucketId?: string,
+    buckets?: BucketMount[]
   ): Promise<ComputeJob | ComputeJob[]> {
     const { consumerAddress, nonce, signature } = await this.getSignedCommandParams(
       nodeUri,
@@ -3330,6 +3339,7 @@ export class P2pProvider {
       if (nodeKey) body.output = eciesencrypt(nodeKey, JSON.stringify(output))
     }
     if (outputBucketId) body.outputBucketId = outputBucketId
+    if (buckets) body.buckets = buckets
 
     const result = await this.sendP2pCommand(
       nodeUri,
@@ -4213,33 +4223,73 @@ export class P2pProvider {
     return this.sendP2pCommand(nodeUri, PROTOCOL_COMMANDS.PUSH_CONFIG, payload)
   }
 
+  /**
+   * Fail closed on a gateway/dial-failure envelope from a paid-storage command.
+   *
+   * `sendP2pCommand` hands back the peer's reply body even when, after the retry budget is
+   * spent, that body is a dial-failure envelope (`{ error: 'Cannot connect to peer' }`) rather
+   * than the command's result — the general P2P contract, kept so `.error` readers still work.
+   * These paid-storage results are typed with no caller-checked `error`, and the HTTP transport
+   * already throws on the equivalent unreachable-node failure, so align P2P: reject a reply that
+   * is missing its required success field (`requiredKey`). A genuine node reply to these commands
+   * always carries that field — including a `pendingRecovery` bucket response, or a create/pay
+   * response that also carries a node `error` note (a legitimate field here) — so it passes
+   * through unchanged, matching what HTTP returns for the same body.
+   */
+  private assertPaidStorageReply<T>(
+    result: any,
+    requiredKey: keyof T & string,
+    command: string
+  ): T {
+    if (
+      result == null ||
+      typeof result !== 'object' ||
+      result[requiredKey] === undefined
+    ) {
+      const detail =
+        typeof result?.error === 'string'
+          ? result.error
+          : result?.error != null
+            ? JSON.stringify(result.error)
+            : `missing "${requiredKey}"`
+      throw new Error(`P2P ${command} failed: ${detail}`)
+    }
+    return result as T
+  }
+
   public async createPersistentStorageBucket(
     nodeUri: OceanNode,
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     payload: PersistentStorageCreateBucketRequest,
     signal?: AbortSignal
-  ): Promise<{
-    bucketId: string
-    owner: string
-    accessList: PersistentStorageAccessList[]
-    label?: string | null
-  }> {
+  ): Promise<PersistentStorageCreateBucketResponse> {
     const authPayload = await this.getSignedCommandParams(
       nodeUri,
       signerOrAuthToken,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET,
       signal
     )
-    return this.sendP2pCommand(
+    const result = await this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET,
       {
         ...authPayload,
         accessLists: payload.accessLists ?? [],
-        label: payload.label
+        writeAccessLists: payload.writeAccessLists ?? [],
+        label: payload.label,
+        chainId: payload.chainId,
+        feeToken: payload.feeToken,
+        packId: payload.packId,
+        subsidyProviders: payload.subsidyProviders,
+        idempotencyKey: payload.idempotencyKey
       },
       signerOrAuthToken,
       signal
+    )
+    return this.assertPaidStorageReply<PersistentStorageCreateBucketResponse>(
+      result,
+      'bucketId',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET
     )
   }
 
@@ -4247,9 +4297,11 @@ export class P2pProvider {
     nodeUri: OceanNode,
     signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
     bucketId: string,
-    label: string | null,
+    // Accepts a bare `string | null` label for back-compat with the pre-sharing signature.
+    update: PersistentStorageUpdateBucketRequest | string | null,
     signal?: AbortSignal
   ): Promise<PersistentStorageUpdateBucketResponse> {
+    const patch = normalizeBucketUpdate(update)
     const authPayload = await this.getSignedCommandParams(
       nodeUri,
       signerOrAuthToken,
@@ -4259,9 +4311,104 @@ export class P2pProvider {
     return this.sendP2pCommand(
       nodeUri,
       PROTOCOL_COMMANDS.PERSISTENT_STORAGE_UPDATE_BUCKET,
-      { ...authPayload, bucketId, label },
+      {
+        ...authPayload,
+        bucketId,
+        label: patch.label,
+        accessLists: patch.accessLists,
+        writeAccessLists: patch.writeAccessLists
+      },
       signerOrAuthToken,
       signal
+    )
+  }
+
+  // Public read (no auth) of the node's paid-storage pack catalogue.
+  public async listPersistentStoragePacks(
+    nodeUri: OceanNode,
+    chainId?: number,
+    signal?: AbortSignal
+  ): Promise<PersistentStoragePacksResponse> {
+    const result = await this.sendP2pCommand(
+      nodeUri,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
+      { chainId },
+      undefined,
+      signal
+    )
+    return this.assertPaidStorageReply<PersistentStoragePacksResponse>(
+      result,
+      'packs',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS
+    )
+  }
+
+  // Quote the escrow payment for a pack (new bucket when bucketId omitted; renewal otherwise).
+  public async initializePersistentStoragePayment(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
+    selection: PersistentStoragePackSelection,
+    bucketId?: string,
+    signal?: AbortSignal
+  ): Promise<PersistentStoragePaymentQuote> {
+    const authPayload = await this.getSignedCommandParams(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+      signal
+    )
+    const result = await this.sendP2pCommand(
+      nodeUri,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+      {
+        ...authPayload,
+        bucketId,
+        chainId: selection.chainId,
+        feeToken: selection.feeToken,
+        packId: selection.packId
+      },
+      signerOrAuthToken,
+      signal
+    )
+    return this.assertPaidStorageReply<PersistentStoragePaymentQuote>(
+      result,
+      'amount',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT
+    )
+  }
+
+  // Renew/upgrade a bucket by paying for a pack again (owner only; escrow must be funded first).
+  public async payPersistentStorageBucket(
+    nodeUri: OceanNode,
+    signerOrAuthToken: SignerOrAuthTokenOrSignatureOrSignatureFunction,
+    bucketId: string,
+    selection: PersistentStoragePackSelection,
+    signal?: AbortSignal
+  ): Promise<PersistentStorageCreateBucketResponse> {
+    const authPayload = await this.getSignedCommandParams(
+      nodeUri,
+      signerOrAuthToken,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+      signal
+    )
+    const result = await this.sendP2pCommand(
+      nodeUri,
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+      {
+        ...authPayload,
+        bucketId,
+        chainId: selection.chainId,
+        feeToken: selection.feeToken,
+        packId: selection.packId,
+        subsidyProviders: selection.subsidyProviders
+      },
+      signerOrAuthToken,
+      signal
+    )
+    return this.assertPaidStorageReply<PersistentStorageCreateBucketResponse>(
+      result,
+      'bucketId',
+      PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET
     )
   }
 
@@ -4636,7 +4783,8 @@ export class P2pProvider {
       dockerEntrypoint,
       metadata,
       secureTls,
-      ports
+      ports,
+      wipeCache
     } = params ?? {}
     const authPayload = await this.getSignedCommandParams(
       nodeUri,
@@ -4664,7 +4812,11 @@ export class P2pProvider {
         ...(secureTls !== undefined ? { secureTls } : {}),
         // Port change — independent of REUSE/RESPEC; omitted ⇒ keep current ports. The node
         // reads only `ports` on restart (never the legacy `exposedPorts`).
-        ...(ports !== undefined ? { ports } : {})
+        ...(ports !== undefined ? { ports } : {}),
+        // Cache wipe — independent of REUSE/RESPEC; omitted ⇒ keep the current cache (except
+        // after a DiskQuotaExceeded stop, where the node wipes it on restart regardless). When
+        // true the node deletes the service cache volume before re-creating the container.
+        ...(wipeCache !== undefined ? { wipeCache } : {})
       },
       signerOrAuthToken,
       signal

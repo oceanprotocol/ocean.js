@@ -324,6 +324,22 @@ const SEED: CatalogSeed[] = [
     category: 'storage'
   },
   {
+    command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_PACKS,
+    description: 'List paid storage packs',
+    category: 'storage',
+    tokenAuth: false
+  },
+  {
+    command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT,
+    description: 'Quote the escrow payment for a storage pack',
+    category: 'storage'
+  },
+  {
+    command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET,
+    description: 'Pay to renew or upgrade a storage bucket',
+    category: 'storage'
+  },
+  {
     command: PROTOCOL_COMMANDS.SERVICE_GET_TEMPLATES,
     description: 'List service templates',
     category: 'service'

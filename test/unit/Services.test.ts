@@ -182,5 +182,77 @@ describe('Service on Demand client wiring', () => {
       expect(captured).to.not.have.property('exposedPorts')
       expect(captured).to.not.have.property('ports')
     })
+
+    it('serviceRestart forwards `wipeCache: true` (alongside other fields)', async () => {
+      // No `as any`: `wipeCache` is a valid, well-typed field on ServiceRestartParams. (The repo's
+      // tsconfig includes only `src/**`, so neither `npm run build` nor `type-check` type-checks
+      // this file — the typing is pinned by the src usage, not by the test.)
+      await ProviderInstance.serviceRestart(NODE, token, 'svc-1', {
+        wipeCache: true,
+        metadata: { run: 'v2' }
+      })
+      expect(captured.wipeCache).to.equal(true)
+      // the new spread must not disturb its neighbours
+      expect(captured.metadata).to.deep.equal({ run: 'v2' })
+    })
+
+    it('serviceRestart forwards an explicit `wipeCache: false` (sent, not omitted)', async () => {
+      // Contract: `false !== undefined`, so it IS sent. Guards against a truthiness-based
+      // simplification that would silently drop an explicit false.
+      await ProviderInstance.serviceRestart(NODE, token, 'svc-1', { wipeCache: false })
+      expect(captured).to.have.property('wipeCache')
+      expect(captured.wipeCache).to.equal(false)
+    })
+
+    it('serviceRestart omits `wipeCache` when not supplied (keeps the current cache)', async () => {
+      await ProviderInstance.serviceRestart(NODE, token, 'svc-1', {})
+      expect(captured).to.not.have.property('wipeCache')
+    })
+  })
+
+  describe('wipeCache forwarding over P2P (serviceRestart)', () => {
+    // The HTTP tests above cover the fetch body. P2pProvider builds its command payload by HAND
+    // (a separate code path on-mcp uses), so a dropped `wipeCache` spread there would be invisible
+    // to the fetch-based tests — pin it independently by stubbing sendP2pCommand.
+    const PEER = '16Uiu2HAkuYfgjXoGcSSFHHUeHQZ7h4L4pSz3nJj9h9nR1aBcDeF'
+    const token = {
+      consumerAddress: '0x0000000000000000000000000000000000000aBc',
+      nonce: '1',
+      signature: '0xsig'
+    } as any
+
+    async function capturePayload(
+      params: Record<string, unknown>
+    ): Promise<Record<string, any>> {
+      const p2p: any = ProviderInstance.getP2PProvider()
+      const original = p2p.sendP2pCommand
+      let payload: any
+      p2p.sendP2pCommand = async (...args: any[]) => {
+        payload = args[2] // (nodeUri, command, payload, auth, signal)
+        return [{ serviceId: 'svc-1' }]
+      }
+      try {
+        await p2p.serviceRestart(PEER, token, 'svc-1', params)
+      } finally {
+        p2p.sendP2pCommand = original
+      }
+      return payload
+    }
+
+    it('forwards `wipeCache: true` in the P2P payload', async () => {
+      const payload = await capturePayload({ wipeCache: true })
+      expect(payload.wipeCache).to.equal(true)
+    })
+
+    it('forwards an explicit `wipeCache: false` in the P2P payload', async () => {
+      const payload = await capturePayload({ wipeCache: false })
+      expect(payload).to.have.property('wipeCache')
+      expect(payload.wipeCache).to.equal(false)
+    })
+
+    it('omits `wipeCache` from the P2P payload when not supplied', async () => {
+      const payload = await capturePayload({})
+      expect(payload).to.not.have.property('wipeCache')
+    })
   })
 })

@@ -1,5 +1,5 @@
 import { MetadataAlgorithm, ConsumerParameter } from '@oceanprotocol/ddo-js'
-import { StorageObject, EncryptMethod } from './File.js'
+import { StorageObject, EncryptMethod, BucketMount } from './File.js'
 import { NodeP2P } from './Provider.js'
 export type ComputeResultType =
   'algorithmLog' | 'output' | 'configrationLog' | 'publishLog'
@@ -101,6 +101,11 @@ export interface ComputeEnvFeatures {
   computeJobs?: boolean // false → COMPUTE_START + FREE_COMPUTE_START rejected
   services?: boolean // false → SERVICE_START rejected; env not service-eligible
   secureTls?: boolean // true → service ports can be served over HTTPS; absent → unsupported
+  // Whether Service-on-Demand containers in this env get a persistent per-service cache volume
+  // (mounted at /tmp/cache_bucket, surviving restarts). Enabled unless set to false: an explicit
+  // false opts the env out; true/absent → enabled. Operator-only (node config); not a per-request
+  // toggle — a client reads it, and clears an existing cache via `wipeCache` on serviceRestart.
+  serviceCache?: boolean
 }
 
 // Daemon-level Service-on-Demand port discovery, surfaced on every environment that belongs to
@@ -233,6 +238,9 @@ export interface ComputeJob {
   agreementId?: string
   expireTimestamp: number
   metadata?: ComputeJobMetadata
+  // User-declared persistent-storage bucket mounts the job was started with (ocean-node #1679),
+  // each bind-mounted at /data/persistentStorage/<bucketId>/.
+  buckets?: BucketMount[]
   terminationDetails?: {
     exitCode?: number
     OOMKilled?: boolean
