@@ -62,9 +62,10 @@ export async function getFairGasPrice(
   gasFeeMultiplier: number
 ): Promise<string> {
   const price = (await signer.provider.getFeeData()).gasPrice
-  const x = BigInt(price.toString())
-  if (gasFeeMultiplier) return (x * BigInt(gasFeeMultiplier)).toString(10)
-  else return x.toString()
+  const x = new BigNumber(price.toString())
+  // the multiplier can be fractional (e.g. 1.05), so round to a whole number of wei
+  if (gasFeeMultiplier) return x.multipliedBy(gasFeeMultiplier).toFixed(0)
+  else return x.toFixed(0)
 }
 
 /**
